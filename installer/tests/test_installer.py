@@ -2700,6 +2700,24 @@ class InstallerTests(unittest.TestCase):
                 self.assertNotIn(b"bmad-setup.cmd", shim_e.read_bytes())
                 self.assertTrue(shim_e.read_bytes().startswith(b"@echo off\r\ngoto :bmad_sync_main\r\n"))
 
+            # Case F: Pre-change wrapper shim invoked with --no-shim still upgrades the retired bmad-setup.cmd wrapper in place
+            shim_f, temp_f, _cache_f, env_f = _make_prechange_env("noshim-legacy")
+            r_f = subprocess.run(
+                ["cmd.exe", "/c", str(shim_f), "update-all", "--no-shim", "--registry", str(empty_reg)],
+                cwd=str(empty_cwd),
+                env=env_f,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(r_f.returncode, 0, msg=r_f.stdout + r_f.stderr)
+            self.assertIn("upgraded retired bmad-setup.cmd wrapper", r_f.stderr)
+            self.assertNotIn("not recognized", r_f.stderr.lower())
+            self.assertEqual(list(temp_f.glob("bmad-template-setup-*.cmd")), [])
+            self.assertNotIn(b"bmad-setup.cmd", shim_f.read_bytes())
+            self.assertTrue(shim_f.read_bytes().startswith(b"@echo off\r\ngoto :bmad_sync_main\r\n"))
+
     @unittest.skipUnless(sys.platform == "win32", "Windows-only .cmd failure-handling test")
     def test_bmad_sync_cmd_failure_handling(self) -> None:
         with tempfile.TemporaryDirectory(prefix="bmad-test-failures-") as tmp:
@@ -2986,41 +3004,68 @@ class InstallerTests(unittest.TestCase):
             # 1. cmd_doctor accurately reports not installed / INSTALLED (not on PATH) / OK (on PATH) using BMAD_ORIG_PATH
             bdir = tmp_path / "bin-doc"
             bdir.mkdir()
-            base_path = os.environ.get("PATH", "")
-            # Filter out any existing directory containing bmad-sync so BMAD_ORIG_PATH is clean
-            clean_parts = [
-                p for p in base_path.split(os.pathsep) if p and not (Path(p) / "bmad-sync.cmd").is_file()
-            ]
-            clean_path = os.pathsep.join(clean_parts)
+            if sys.platform == "win32":
+                base_path = os.environ.get("PATH", "")
+                # Filter out any existing directory containing bmad-sync so BMAD_ORIG_PATH is clean
+                clean_parts = [
+                    p for p in base_path.split(os.pathsep) if p and not (Path(p) / "bmad-sync.cmd").is_file()
+                ]
+                clean_path = os.pathsep.join(clean_parts)
 
-            env_doc = dict(
-                os.environ,
-                BMAD_BIN_DIR=str(bdir),
-                BMAD_SKIP_USER_PATH="1",
-                BMAD_ORIG_PATH=clean_path,
-                PATH=f"{bdir}{os.pathsep}{clean_path}",
-            )
-            r_not = run_installer(
-                "doctor", "--no-shim", "--caller-cwd", str(empty_cwd), "--registry", str(reg), template_root=tpl, env=env_doc
-            )
-            self.assertEqual(r_not.returncode, 0, msg=r_not.stdout + r_not.stderr)
-            self.assertIn("bmad-sync     : not installed yet", r_not.stdout)
+                env_doc = dict(
+                    os.environ,
+                    BMAD_BIN_DIR=str(bdir),
+                    BMAD_SKIP_USER_PATH="1",
+                    BMAD_ORIG_PATH=clean_path,
+                    PATH=f"{bdir}{os.pathsep}{clean_path}",
+                )
+                r_not = run_installer(
+                    "doctor", "--no-shim", "--caller-cwd", str(empty_cwd), "--registry", str(reg), template_root=tpl, env=env_doc
+                )
+                self.assertEqual(r_not.returncode, 0, msg=r_not.stdout + r_not.stderr)
+                self.assertIn("bmad-sync     : not installed yet", r_not.stdout)
 
-            # Without --no-shim, installs bmad-sync.cmd, yet BMAD_ORIG_PATH does NOT contain bdir -> reports INSTALLED (not on PATH)
-            r_inst = run_installer(
-                "doctor", "--caller-cwd", str(empty_cwd), "--registry", str(reg), template_root=tpl, env=env_doc
-            )
-            self.assertEqual(r_inst.returncode, 0, msg=r_inst.stdout + r_inst.stderr)
-            self.assertIn(f"INSTALLED at {bdir / 'bmad-sync.cmd'}", r_inst.stdout)
+                # Without --no-shim, installs bmad-sync.cmd, yet BMAD_ORIG_PATH does NOT contain bdir -> reports INSTALLED (not on PATH)
+                r_inst = run_installer(
+                    "doctor", "--caller-cwd", str(empty_cwd), "--registry", str(reg), template_root=tpl, env=env_doc
+                )
+                self.assertEqual(r_inst.returncode, 0, msg=r_inst.stdout + r_inst.stderr)
+                self.assertIn(f"INSTALLED at {bdir / 'bmad-sync.cmd'}", r_inst.stdout)
 
-            # With bdir present in BMAD_ORIG_PATH -> reports OK (on PATH)
-            env_on_path = dict(env_doc, BMAD_ORIG_PATH=f"{bdir}{os.pathsep}{clean_path}")
-            r_on = run_installer(
-                "doctor", "--no-shim", "--caller-cwd", str(empty_cwd), "--registry", str(reg), template_root=tpl, env=env_on_path
-            )
-            self.assertEqual(r_on.returncode, 0, msg=r_on.stdout + r_on.stderr)
-            self.assertIn("bmad-sync     : OK -", r_on.stdout)
-            self.assertIn("(on PATH)", r_on.stdout)
+                # With bdir present in BMAD_ORIG_PATH -> reports OK (on PATH)
+                env_on_path = dict(env_doc, BMAD_ORIG_PATH=f"{bdir}{os.pathsep}{clean_path}")
+                r_on = run_installer(
+                    "doctor", "--no-shim", "--caller-cwd", str(empty_cwd), "--registry", str(reg), template_root=tpl, env=env_on_path
+                )
+                self.assertEqual(r_on.returncode, 0, msg=r_on.stdout + r_on.stderr)
+                self.assertIn("bmad-sync     : OK -", r_on.stdout)
+                self.assertIn("(on PATH)", r_on.stdout)
+            else:
+                real_which = shutil.which
+
+                def _mock_which(name: str, path: str | None = None) -> str | None:
+                    if name == "bmad-sync":
+                        return str(bdir / "bmad-sync.cmd") if (path and str(bdir) in path.split(os.pathsep)) else None
+                    return real_which(name, path=path)
+
+                with patch.object(install_mod.shutil, "which", side_effect=_mock_which):
+                    with patch.dict(os.environ, {"BMAD_BIN_DIR": str(bdir), "BMAD_ORIG_PATH": "/usr/bin"}):
+                        out1 = io.StringIO()
+                        with redirect_stdout(out1):
+                            install_mod.cmd_doctor(tpl, None, reg, no_shim=True)
+                        self.assertIn("bmad-sync     : not installed yet", out1.getvalue())
+
+                        out2 = io.StringIO()
+                        with redirect_stdout(out2):
+                            install_mod.cmd_doctor(tpl, None, reg, no_shim=False)
+                        self.assertIn(f"INSTALLED at {bdir / 'bmad-sync.cmd'}", out2.getvalue())
+
+                    with patch.dict(os.environ, {"BMAD_BIN_DIR": str(bdir), "BMAD_ORIG_PATH": f"{bdir}{os.pathsep}/usr/bin"}):
+                        out3 = io.StringIO()
+                        with redirect_stdout(out3):
+                            install_mod.cmd_doctor(tpl, None, reg, no_shim=True)
+                        self.assertIn("bmad-sync     : OK -", out3.getvalue())
+                        self.assertIn("(on PATH)", out3.getvalue())
 
             # 2. ensure_user_path_entry unit tests (PowerShell .NET API, drive-root C:\ handling, warning on failure, skip guard)
             with patch.object(install_mod.sys, "platform", "win32"):
@@ -3086,7 +3131,7 @@ class InstallerTests(unittest.TestCase):
 
             stage_repo = tmp_path / "release-stage"
             _copy_minimal_template(stage_repo, include_extra_skill=False)
-            pkg_env = dict(os.environ, TAG="v9.9.9-test", REPO="ExampleOrg/bmad-template")
+            pkg_env = dict(os.environ, TAG="v9.9.9", REPO="ExampleOrg/bmad-template")
             pkg_proc = subprocess.run(
                 [sys.executable, "-c", pkg_script],
                 cwd=str(stage_repo),
@@ -3112,9 +3157,292 @@ class InstallerTests(unittest.TestCase):
             self.assertEqual(out_sha.read_text(encoding="utf-8"), f"{expected_sha}  bmad-sync.cmd\n")
             notes_text = out_notes.read_text(encoding="utf-8")
             self.assertNotIn("bmad-setup", notes_text.lower())
+            self.assertIn("https://github.com/ExampleOrg/bmad-template/releases/download/v9.9.9/bmad-sync.cmd", notes_text)
+            self.assertNotIn("/releases/latest/download/bmad-sync.cmd", notes_text)
             self.assertIn("if ($LASTEXITCODE -eq 0)", notes_text)
             self.assertIn("Open a new terminal", notes_text)
             self.assertIn(f"{expected_sha}  bmad-sync.cmd", notes_text)
+
+    def test_coderabbit_rules_cleanup_adoption_and_bootstrap_edge_cases(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bmad-test-cr-") as tmp:
+            tmp_path = Path(tmp)
+            tpl = tmp_path / "tpl"
+            _copy_minimal_template(tpl, include_extra_skill=False)
+            registry = tmp_path / "registry.json"
+
+            # CR#6 (Python): relative BMAD_BIN_DIR rejected cleanly with exit 2
+            with patch.dict(os.environ, {"BMAD_BIN_DIR": "relative\\bin"}):
+                with self.assertRaises(ValueError):
+                    install_mod.default_bin_dir()
+            r_rel = run_installer(
+                "bootstrap",
+                "--no-shim",
+                template_root=tpl,
+                env=dict(os.environ, BMAD_BIN_DIR="relative/bin", BMAD_SKIP_USER_PATH="1"),
+            )
+            self.assertEqual(r_rel.returncode, 2, msg=r_rel.stdout + r_rel.stderr)
+            self.assertIn("BMAD_BIN_DIR must be an absolute path", r_rel.stderr)
+
+            # CR#7: remove_marked_block preserves tight spacing & extra project blank lines
+            block = "<!-- bmad-template:start -->\nshared\n<!-- bmad-template:end -->"
+            self.assertEqual(
+                install_mod.remove_marked_block(f"A\n{block}\nB\n", install_mod.AGENTS_START_MARKER, install_mod.AGENTS_END_MARKER),
+                "A\nB\n",
+            )
+            self.assertEqual(
+                install_mod.remove_marked_block(
+                    f"A\n\n\n{block}\n\n\nB\n", install_mod.AGENTS_START_MARKER, install_mod.AGENTS_END_MARKER
+                ),
+                "A\n\n\n\nB\n",
+            )
+            self.assertEqual(
+                install_mod.remove_marked_block(
+                    f"A\n\n{block}\n\nB\n", install_mod.AGENTS_START_MARKER, install_mod.AGENTS_END_MARKER
+                ),
+                "A\n\nB\n",
+            )
+
+            # CR#8: cmd_bootstrap returns 1 with manual guidance when ensure_user_path_entry returns False, and 0 with BMAD_SKIP_USER_PATH=1
+            bdir_fail = tmp_path / "bin-path-fail"
+            env_no_skip = {k: v for k, v in os.environ.items() if k != "BMAD_SKIP_USER_PATH"}
+            env_no_skip["BMAD_BIN_DIR"] = str(bdir_fail)
+            env_no_skip["BMAD_ORIG_PATH"] = ""
+            err_buf = io.StringIO()
+            out_buf = io.StringIO()
+            with patch.object(install_mod.sys, "platform", "win32"), patch.dict(
+                os.environ, env_no_skip, clear=True
+            ), patch.object(install_mod, "ensure_user_path_entry", return_value=False), redirect_stdout(
+                out_buf
+            ), redirect_stderr(
+                err_buf
+            ):
+                rc_fail = install_mod.cmd_bootstrap(tpl, no_shim=False)
+            self.assertEqual(rc_fail, 1)
+            self.assertNotIn("Bootstrap complete!", out_buf.getvalue())
+            self.assertIn(str(bdir_fail / "bmad-sync.cmd"), err_buf.getvalue())
+            self.assertIn(str(bdir_fail), err_buf.getvalue())
+
+            bdir_skip = tmp_path / "bin-path-skip"
+            out_skip = io.StringIO()
+            with patch.object(install_mod.sys, "platform", "win32"), patch.dict(
+                os.environ, dict(env_no_skip, BMAD_BIN_DIR=str(bdir_skip), BMAD_SKIP_USER_PATH="1"), clear=True
+            ), redirect_stdout(out_skip):
+                rc_skip = install_mod.cmd_bootstrap(tpl, no_shim=False)
+            self.assertEqual(rc_skip, 0)
+            self.assertIn("Bootstrap complete!", out_skip.getvalue())
+
+            # CR#9: tracked pre-existing .github/instructions/bmad-template.instructions.md is refused without touching it or AGENTS.md
+            p_tracked_cop = tmp_path / "TrackedCopilotConflict"
+            p_tracked_cop.mkdir()
+            init_git_repo(p_tracked_cop)
+            orig_agents = "# Team Rules\n"
+            orig_cop = "# Existing repo-owned copilot instructions\n"
+            (p_tracked_cop / "AGENTS.md").write_text(orig_agents, encoding="utf-8")
+            cop_file = p_tracked_cop / ".github" / "instructions" / "bmad-template.instructions.md"
+            cop_file.parent.mkdir(parents=True)
+            cop_file.write_text(orig_cop, encoding="utf-8")
+            run_git(p_tracked_cop, "add", "AGENTS.md", ".github/instructions/bmad-template.instructions.md")
+            run_git(p_tracked_cop, "commit", "-m", "track agents and copilot file")
+
+            r_conflict = run_installer(
+                str(p_tracked_cop),
+                "--mode",
+                "local",
+                "--local-rules",
+                "copilot",
+                "--non-interactive",
+                "--no-shim",
+                "--registry",
+                str(registry),
+                template_root=tpl,
+            )
+            self.assertEqual(r_conflict.returncode, 1, msg=r_conflict.stdout + r_conflict.stderr)
+            self.assertIn("Refusing to overwrite git-tracked", r_conflict.stderr)
+            self.assertEqual(cop_file.read_text(encoding="utf-8"), orig_cop)
+            self.assertEqual((p_tracked_cop / "AGENTS.md").read_text(encoding="utf-8"), orig_agents)
+            self.assertFalse((p_tracked_cop / "_bmad" / ".bmad-template-state.json").exists())
+
+            # CR#10: directory at .github/instructions/bmad-template.instructions.md during agents -> copilot switch leaves AGENTS.md & state intact
+            p_dir_conflict = tmp_path / "DirCopilotConflict"
+            p_dir_conflict.mkdir()
+            init_git_repo(p_dir_conflict)
+            (p_dir_conflict / "AGENTS.md").write_text("# App Rules\n", encoding="utf-8")
+            run_git(p_dir_conflict, "add", "AGENTS.md")
+            run_git(p_dir_conflict, "commit", "-m", "track agents")
+            self.assertEqual(
+                run_installer(
+                    str(p_dir_conflict),
+                    "--mode",
+                    "local",
+                    "--local-rules",
+                    "agents",
+                    "--non-interactive",
+                    "--no-shim",
+                    "--registry",
+                    str(registry),
+                    template_root=tpl,
+                ).returncode,
+                0,
+            )
+            agents_before = (p_dir_conflict / "AGENTS.md").read_text(encoding="utf-8")
+            state_before = (p_dir_conflict / "_bmad" / ".bmad-template-state.json").read_text(encoding="utf-8")
+            (p_dir_conflict / ".github" / "instructions" / "bmad-template.instructions.md").mkdir(parents=True)
+
+            r_dir_fail = run_installer(
+                str(p_dir_conflict),
+                "--mode",
+                "local",
+                "--local-rules",
+                "copilot",
+                "--non-interactive",
+                "--no-shim",
+                "--registry",
+                str(registry),
+                template_root=tpl,
+            )
+            self.assertEqual(r_dir_fail.returncode, 1, msg=r_dir_fail.stdout + r_dir_fail.stderr)
+            self.assertIn("Refusing to overwrite directory", r_dir_fail.stderr)
+            self.assertEqual((p_dir_conflict / "AGENTS.md").read_text(encoding="utf-8"), agents_before)
+            self.assertEqual((p_dir_conflict / "_bmad" / ".bmad-template-state.json").read_text(encoding="utf-8"), state_before)
+
+            # CR#11: fresh local+agents adopting a pre-existing upstream block restores that exact block on switch to none, copilot, and uninstall
+            upstream_block = "<!-- bmad-template:start -->\nUpstream org rules v1\n<!-- bmad-template:end -->"
+            orig_upstream_agents = f"# Upstream Repo\n\n{upstream_block}\n\n# Footer\n"
+
+            for action in ("none", "copilot", "uninstall"):
+                p_adopt = tmp_path / f"AdoptRestore_{action}"
+                p_adopt.mkdir()
+                init_git_repo(p_adopt)
+                (p_adopt / "AGENTS.md").write_text(orig_upstream_agents, encoding="utf-8")
+                run_git(p_adopt, "add", "AGENTS.md")
+                run_git(p_adopt, "commit", "-m", "track upstream block")
+
+                # First install + re-sync adopt and preserve adopted_agents_block
+                for _ in range(2):
+                    r_ad = run_installer(
+                        str(p_adopt),
+                        "--mode",
+                        "local",
+                        "--local-rules",
+                        "agents",
+                        "--non-interactive",
+                        "--no-shim",
+                        "--registry",
+                        str(registry),
+                        template_root=tpl,
+                    )
+                    self.assertEqual(r_ad.returncode, 0, msg=r_ad.stdout + r_ad.stderr)
+                st_ad = json.loads((p_adopt / "_bmad" / ".bmad-template-state.json").read_text(encoding="utf-8"))
+                self.assertEqual(st_ad.get("adopted_agents_block"), upstream_block)
+                self.assertNotIn("Upstream org rules v1", (p_adopt / "AGENTS.md").read_text(encoding="utf-8"))
+
+                if action == "uninstall":
+                    r_act = run_installer("uninstall", str(p_adopt), "--no-shim", "--registry", str(registry), template_root=tpl)
+                    self.assertEqual(r_act.returncode, 0, msg=r_act.stdout + r_act.stderr)
+                else:
+                    r_act = run_installer(
+                        str(p_adopt),
+                        "--mode",
+                        "local",
+                        "--local-rules",
+                        action,
+                        "--non-interactive",
+                        "--no-shim",
+                        "--registry",
+                        str(registry),
+                        template_root=tpl,
+                    )
+                    self.assertEqual(r_act.returncode, 0, msg=r_act.stdout + r_act.stderr)
+                    st_after = json.loads((p_adopt / "_bmad" / ".bmad-template-state.json").read_text(encoding="utf-8"))
+                    self.assertNotIn("adopted_agents_block", st_after)
+
+                self.assertEqual((p_adopt / "AGENTS.md").read_text(encoding="utf-8"), orig_upstream_agents)
+                self.assertEqual(run_git(p_adopt, "status", "--porcelain").stdout.strip(), "")
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only .cmd security and arg edge-case test")
+    def test_bmad_sync_cmd_cwd_hijack_double_dash_and_relative_bin_dir(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bmad-test-cmd-cr-") as tmp:
+            tmp_path = Path(tmp)
+            dl_cmd = tmp_path / "bmad-sync.cmd"
+            shutil.copy2(BOOTSTRAP_CMD, dl_cmd)
+            bin_dir = tmp_path / "bin"
+            reg = tmp_path / "reg.json"
+
+            # CR#2: fake uv.exe and git.exe in CWD are ignored even when CWD is prepended to PATH
+            remote_repo = tmp_path / "remote-hijack"
+            _copy_minimal_template(remote_repo, include_extra_skill=False)
+            shutil.copytree(
+                TEMPLATE_ROOT / "installer",
+                remote_repo / "installer",
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "tests"),
+            )
+            init_git_repo(remote_repo)
+            run_git(remote_repo, "add", "-A")
+            run_git(remote_repo, "commit", "-m", "v1")
+
+            hijack_cwd = tmp_path / "HijackCwd"
+            hijack_cwd.mkdir()
+            (hijack_cwd / "uv.exe").write_bytes(b"not-a-real-uv-exe")
+            (hijack_cwd / "git.exe").write_bytes(b"not-a-real-git-exe")
+
+            env_hijack = os.environ.copy()
+            env_hijack.pop("BMAD_LOCAL_REPO", None)
+            env_hijack["BMAD_REPO_URL"] = str(remote_repo)
+            env_hijack["BMAD_REPO_BRANCH"] = "main"
+            env_hijack["BMAD_CACHE_ROOT"] = str(tmp_path / "cache")
+            env_hijack["BMAD_BIN_DIR"] = str(bin_dir)
+            env_hijack["BMAD_SKIP_USER_PATH"] = "1"
+            env_hijack["PATH"] = f"{hijack_cwd};{env_hijack['PATH']}"
+
+            p_hijack = subprocess.run(
+                ["cmd.exe", "/c", str(dl_cmd), "bootstrap", "--no-shim", "--registry", str(reg)],
+                cwd=str(hijack_cwd),
+                env=env_hijack,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(p_hijack.returncode, 0, msg=p_hijack.stdout + p_hijack.stderr)
+            self.assertIn("Bootstrap complete!", p_hijack.stdout)
+            self.assertTrue((tmp_path / "cache" / "repo" / ".git").exists())
+
+            # CR#5: `bmad-sync.cmd -- --help` stops flag parsing at `--` and passes `--help` to Python as a target path
+            empty_cwd = tmp_path / "EmptyCwd"
+            empty_cwd.mkdir()
+            env_local = os.environ.copy()
+            env_local["BMAD_LOCAL_REPO"] = str(TEMPLATE_ROOT)
+            env_local["BMAD_CACHE_ROOT"] = str(tmp_path / "cache")
+            env_local["BMAD_BIN_DIR"] = str(bin_dir)
+            env_local["BMAD_SKIP_USER_PATH"] = "1"
+            p_dd = subprocess.run(
+                ["cmd.exe", "/c", str(dl_cmd), "--no-shim", "--", "--help"],
+                cwd=str(empty_cwd),
+                env=env_local,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(p_dd.returncode, 1, msg=p_dd.stdout + p_dd.stderr)
+            self.assertIn("Target directory does not exist", p_dd.stderr)
+            self.assertIn("--help", p_dd.stderr)
+            self.assertNotIn("usage: bmad-sync", p_dd.stdout)
+
+            # CR#6 (.cmd): relative BMAD_BIN_DIR (and drive-relative C:rel) exit 2 without writing anything
+            for bad_bin in ("relative\\bin", "C:drive-relative", ".\\bin"):
+                p_rel = subprocess.run(
+                    ["cmd.exe", "/c", str(dl_cmd)],
+                    cwd=str(empty_cwd),
+                    env=dict(env_local, BMAD_BIN_DIR=bad_bin),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    check=False,
+                )
+                self.assertEqual(p_rel.returncode, 2, msg=f"{bad_bin}: {p_rel.stdout}{p_rel.stderr}")
+                self.assertIn("BMAD_BIN_DIR must be an absolute path", p_rel.stderr)
+                self.assertEqual(list(empty_cwd.iterdir()), [])
 
 
 if __name__ == "__main__":

@@ -250,7 +250,10 @@ def default_registry_path() -> Path:
 def default_bin_dir() -> Path:
     env_override = os.environ.get("BMAD_BIN_DIR", "").strip()
     if env_override:
-        return Path(env_override)
+        path = Path(env_override)
+        if not path.is_absolute():
+            raise ValueError(f"BMAD_BIN_DIR must be an absolute path: {env_override!r}")
+        return path
     return Path.home() / ".local" / "bin"
 
 
@@ -400,6 +403,11 @@ def _write_text_with_meta(path: Path, text: str, *, has_bom: bool = False, newli
     path.write_bytes(payload)
 
 
+def _extract_marked_block(existing: str, start_marker: str, end_marker: str) -> str | None:
+    match = _marked_block_pattern(start_marker, end_marker).search(existing.replace("\r\n", "\n"))
+    return match.group(0) if match else None
+
+
 def remove_marked_block(existing: str, start_marker: str, end_marker: str) -> str:
     normalized = existing.replace("\r\n", "\n")
     pattern = _marked_block_pattern(start_marker, end_marker)
@@ -410,7 +418,11 @@ def remove_marked_block(existing: str, start_marker: str, end_marker: str) -> st
         before = normalized[: match.start()]
         after = normalized[match.end() :]
         if before.strip() and after.strip():
-            normalized = before.rstrip("\n") + "\n\n" + after.lstrip("\n")
+            if after.startswith("\n"):
+                after = after[1:]
+            if before.endswith("\n\n") and after.startswith("\n"):
+                after = after[1:]
+            normalized = before + after
         elif before.strip():
             normalized = before.rstrip("\n") + "\n"
         elif after.strip():
@@ -541,12 +553,17 @@ def _build_prechange_upgrade_payload(existing_bytes: bytes, canonical_bytes: byt
     return prefix + b"".join(pad_chunks) + landing + b":bmad_sync_main\r\n" + canonical_bytes
 
 
-def install_path_shim(template_root: Path, bin_dir: Path | None = None) -> Path | None:
+def _install_path_shim_with_status(
+    template_root: Path,
+    bin_dir: Path | None = None,
+    *,
+    update_user_path: bool = True,
+) -> tuple[Path | None, bool]:
     target_bin = bin_dir if bin_dir is not None else default_bin_dir()
     source_cmd = template_root / "bootstrap" / "bmad-sync.cmd"
     if not source_cmd.is_file():
         print(f"[bmad-template] Warning: bootstrap script not found at {source_cmd}.", file=sys.stderr)
-        return None
+        return None, False
     try:
         target_bin.mkdir(parents=True, exist_ok=True)
         shim_path = target_bin / "bmad-sync.cmd"
@@ -582,15 +599,26 @@ def install_path_shim(template_root: Path, bin_dir: Path | None = None) -> Path 
                         pass
                 tmp_path.unlink(missing_ok=True)
                 raise
-        if bin_dir is None and sys.platform == "win32" and os.environ.get("BMAD_SKIP_USER_PATH") != "1":
+        path_ok = True
+        if (
+            update_user_path
+            and bin_dir is None
+            and sys.platform == "win32"
+            and os.environ.get("BMAD_SKIP_USER_PATH") != "1"
+        ):
             orig_path = os.environ.get("BMAD_ORIG_PATH")
             check_path = orig_path if orig_path is not None else os.environ.get("PATH")
             if wrote or not _path_env_contains(check_path, target_bin):
-                ensure_user_path_entry(target_bin)
-        return shim_path
+                path_ok = ensure_user_path_entry(target_bin)
+        return shim_path, path_ok
     except OSError as exc:
         print(f"[bmad-template] Warning: could not write bmad-sync.cmd ({exc}).", file=sys.stderr)
-        return None
+        return None, False
+
+
+def install_path_shim(template_root: Path, bin_dir: Path | None = None) -> Path | None:
+    shim_path, _ = _install_path_shim_with_status(template_root, bin_dir=bin_dir)
+    return shim_path
 
 
 # --------------------------------------------------------------------------------------
@@ -927,14 +955,19 @@ def _cleanup_local_instructions(target: Path) -> bool:
     return True
 
 
-def _cleanup_agents_managed_block(target: Path) -> bool:
-    """Remove only the managed bmad-template block from AGENTS.md; unlink only if empty, untracked, and not a symlink."""
+def _cleanup_agents_managed_block(target: Path, *, restore_block: str | None = None) -> bool:
+    """Remove only the managed bmad-template block from AGENTS.md (or restore an adopted upstream block)."""
     agents_path = target / "AGENTS.md"
     if not agents_path.is_file():
         return False
     existing, has_bom, newline = _read_text_with_meta(agents_path)
-    if not has_marked_block(existing, AGENTS_START_MARKER, AGENTS_END_MARKER):
+    pattern = _marked_block_pattern(AGENTS_START_MARKER, AGENTS_END_MARKER)
+    if not pattern.search(existing):
         return False
+    if restore_block:
+        restored = pattern.sub(lambda _m: restore_block.replace("\r\n", "\n"), existing, count=1)
+        _write_text_with_meta(agents_path, restored, has_bom=has_bom, newline=newline)
+        return True
     cleaned = remove_marked_block(existing, AGENTS_START_MARKER, AGENTS_END_MARKER)
     if cleaned:
         _write_text_with_meta(agents_path, cleaned, has_bom=has_bom, newline=newline)
@@ -954,6 +987,8 @@ def apply_shared_rules(
     prev_mode: str | None = None,
     prev_local_rules_target: str | None = None,
     prev_local_rules_file: str | None = None,
+    prev_adopted_agents_block: str | None = None,
+    adopted_block_out: list[str | None] | None = None,
 ) -> tuple[str | None, bool]:
     """Apply shared rules to AGENTS.md, local Copilot instructions, or skip (none).
 
@@ -975,15 +1010,22 @@ def apply_shared_rules(
     )
 
     if mode == "committed":
-        # Clean up any leftover local-only instructions file if switching from local -> committed
-        if had_local_instructions:
-            _cleanup_local_instructions(target)
         if agents_path.is_file():
             existing, has_bom, newline = _read_text_with_meta(agents_path)
         else:
             existing, has_bom, newline = "", False, "\n"
+        adopted_block = (
+            prev_adopted_agents_block
+            if prev_managed_agents
+            else _extract_marked_block(existing, AGENTS_START_MARKER, AGENTS_END_MARKER)
+        )
         updated = upsert_marked_block(existing, AGENTS_START_MARKER, AGENTS_END_MARKER, rules_text)
         _write_text_with_meta(agents_path, updated, has_bom=has_bom, newline=newline)
+        # Clean up any leftover local-only instructions file if switching from local -> committed
+        if had_local_instructions:
+            _cleanup_local_instructions(target)
+        if adopted_block_out is not None:
+            adopted_block_out.append(adopted_block)
         return "AGENTS.md", False
 
     # mode == "local"
@@ -992,8 +1034,20 @@ def apply_shared_rules(
         raise ValueError(f"Unsupported local_rules_target: {effective_target!r}")
 
     if effective_target == "copilot":
-        if prev_managed_agents:
-            _cleanup_agents_managed_block(target)
+        if local_instr_path.is_dir():
+            raise RuntimeError(
+                f"Refusing to overwrite directory at {LOCAL_INSTRUCTIONS_REL_PATH.as_posix()}."
+            )
+        if (
+            not had_local_instructions
+            and local_instr_path.exists()
+            and is_git_repo(target)
+            and is_git_tracked(target, LOCAL_INSTRUCTIONS_REL_PATH.as_posix())
+        ):
+            raise RuntimeError(
+                f"Refusing to overwrite git-tracked {LOCAL_INSTRUCTIONS_REL_PATH.as_posix()} "
+                "that is not managed by Shared BMad Template."
+            )
         local_instr_path.parent.mkdir(parents=True, exist_ok=True)
         frontmatter = '---\napplyTo: "**"\n---\n\n'
         body = (
@@ -1003,24 +1057,37 @@ def apply_shared_rules(
             f"{AGENTS_END_MARKER}\n"
         )
         local_instr_path.write_text(body, encoding="utf-8")
+        if prev_managed_agents:
+            _cleanup_agents_managed_block(target, restore_block=prev_adopted_agents_block)
+        if adopted_block_out is not None:
+            adopted_block_out.append(None)
         return LOCAL_INSTRUCTIONS_REL_PATH.as_posix(), True
 
     if effective_target == "none":
         if had_local_instructions:
             _cleanup_local_instructions(target)
         if prev_managed_agents:
-            _cleanup_agents_managed_block(target)
+            _cleanup_agents_managed_block(target, restore_block=prev_adopted_agents_block)
+        if adopted_block_out is not None:
+            adopted_block_out.append(None)
         return None, False
 
     # effective_target == "agents"
-    if had_local_instructions:
-        _cleanup_local_instructions(target)
     if agents_path.is_file():
         existing, has_bom, newline = _read_text_with_meta(agents_path)
     else:
         existing, has_bom, newline = "", False, "\n"
+    adopted_block = (
+        prev_adopted_agents_block
+        if prev_managed_agents
+        else _extract_marked_block(existing, AGENTS_START_MARKER, AGENTS_END_MARKER)
+    )
     updated = upsert_marked_block(existing, AGENTS_START_MARKER, AGENTS_END_MARKER, rules_text)
     _write_text_with_meta(agents_path, updated, has_bom=has_bom, newline=newline)
+    if had_local_instructions:
+        _cleanup_local_instructions(target)
+    if adopted_block_out is not None:
+        adopted_block_out.append(adopted_block)
     tracked_agents = is_git_repo(target) and is_git_tracked(target, "AGENTS.md")
     return "AGENTS.md", not tracked_agents
 
@@ -1228,15 +1295,28 @@ def cmd_install(
     # 6. Apply shared rules (AGENTS.md, local Copilot instructions, or skipped)
     rules_src = template_root / "customization" / "agents-rules.md"
     rules_text = rules_src.read_text(encoding="utf-8") if rules_src.is_file() else ""
-    rules_rel_path, exclude_rules_file = apply_shared_rules(
-        target,
-        rules_text,
-        mode=mode,
-        local_rules_target=local_rules_target,
-        prev_mode=prev_mode,
-        prev_local_rules_target=prev_local_rules_target,
-        prev_local_rules_file=prev_local_rules if isinstance(prev_local_rules, str) else None,
+    prev_adopted_agents_block = (
+        prev_state.get("adopted_agents_block")
+        if isinstance(prev_state.get("adopted_agents_block"), str) and prev_state.get("adopted_agents_block")
+        else None
     )
+    adopted_block_out: list[str | None] = []
+    try:
+        rules_rel_path, exclude_rules_file = apply_shared_rules(
+            target,
+            rules_text,
+            mode=mode,
+            local_rules_target=local_rules_target,
+            prev_mode=prev_mode,
+            prev_local_rules_target=prev_local_rules_target,
+            prev_local_rules_file=prev_local_rules if isinstance(prev_local_rules, str) else None,
+            prev_adopted_agents_block=prev_adopted_agents_block,
+            adopted_block_out=adopted_block_out,
+        )
+    except (RuntimeError, OSError) as exc:
+        print(f"[bmad-template] ERROR: {exc}", file=sys.stderr)
+        return 1
+    adopted_agents_block = adopted_block_out[0] if adopted_block_out else None
 
     # 6b. Clean legacy npx skills-lock.json entries for template-managed skills
     lock_action, lock_stripped = cleanup_legacy_skills_lock(
@@ -1270,7 +1350,7 @@ def cmd_install(
         update_git_exclude(target, exclude_entries)
 
     # 8. Save project state (no machine-specific paths so it is safe to commit in committed mode)
-    new_state = {
+    new_state: dict[str, Any] = {
         "schema_version": 1,
         "mode": mode,
         "template_commit": get_template_commit(template_root),
@@ -1281,6 +1361,8 @@ def cmd_install(
         "local_rules_file": rules_rel_path if mode == "local" else None,
         "auto_user_config_sha256": auto_user_config_sha256,
     }
+    if adopted_agents_block is not None:
+        new_state["adopted_agents_block"] = adopted_agents_block
     write_json_file(state_path, new_state)
 
     # 9. Record in per-dev registry and install/refresh bmad-sync.cmd
@@ -1330,8 +1412,25 @@ def cmd_install(
 
 
 def cmd_bootstrap(template_root: Path, *, no_shim: bool) -> int:
-    shim_path = None if no_shim else install_path_shim(template_root)
-    if not no_shim and shim_path is None:
+    if no_shim:
+        shim_path, path_ok = None, True
+    else:
+        shim_path, path_ok = _install_path_shim_with_status(template_root)
+        if shim_path is None:
+            return 1
+
+    if shim_path is not None and not path_ok:
+        print(
+            f"[bmad-template] Partially bootstrapped: template cache ready at {template_root} "
+            f"(commit {get_template_commit(template_root)}) and command written to {shim_path}, "
+            "but persistent User PATH could not be updated automatically.",
+            file=sys.stderr,
+        )
+        print(
+            f"[bmad-template] Add '{shim_path.parent}' to your User PATH manually (then open a new terminal), "
+            f"or invoke '{shim_path}' directly.",
+            file=sys.stderr,
+        )
         return 1
 
     print(
@@ -1470,7 +1569,12 @@ def cmd_uninstall(
         _cleanup_local_instructions(target)
 
     if prev_mode == "committed" or prev_local_rules_target == "agents":
-        _cleanup_agents_managed_block(target)
+        adopted_agents_block = (
+            state.get("adopted_agents_block")
+            if isinstance(state.get("adopted_agents_block"), str) and state.get("adopted_agents_block")
+            else None
+        )
+        _cleanup_agents_managed_block(target, restore_block=adopted_agents_block)
 
     # Clean .git/info/exclude managed block
     if is_git_repo(target):
@@ -1658,11 +1762,18 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 
 def _rescue_prechange_wrapper_shim(raw_argv: list[str]) -> None:
-    """Upgrade an in-flight pre-change wrapper shim before CLI parsing so --help and exit-2 paths rescue it."""
+    """Upgrade an in-flight pre-change wrapper shim before CLI parsing so --help, exit-2, and --no-shim paths rescue it."""
     if not os.environ.get("BMAD_RUN_CMD", "").strip():
         return
-    if any(arg.lower() == "--no-shim" for arg in raw_argv):
-        return
+    no_shim = any(arg.lower() == "--no-shim" for arg in raw_argv)
+    if no_shim:
+        shim_path = default_bin_dir() / "bmad-sync.cmd"
+        try:
+            existing_bytes = shim_path.read_bytes() if shim_path.is_file() else b""
+        except OSError:
+            return
+        if b"bmad-setup.cmd" not in existing_bytes or b'call "%BMAD_RUN_CMD%" %*' not in existing_bytes:
+            return
     tpl_root = Path(__file__).resolve().parents[1]
     for idx, arg in enumerate(raw_argv):
         if arg == "--template-root" and idx + 1 < len(raw_argv):
@@ -1671,7 +1782,13 @@ def _rescue_prechange_wrapper_shim(raw_argv: list[str]) -> None:
         if arg.startswith("--template-root="):
             tpl_root = Path(arg.split("=", 1)[1]).resolve()
             break
-    install_path_shim(tpl_root)
+    upgraded_path, _ = _install_path_shim_with_status(tpl_root, update_user_path=not no_shim)
+    if no_shim and upgraded_path is not None:
+        print(
+            f"[bmad-template] Note: upgraded retired bmad-setup.cmd wrapper at '{upgraded_path}' in place "
+            "(without modifying User PATH under --no-shim) so future bmad-sync runs continue working.",
+            file=sys.stderr,
+        )
 
 
 def _collect_project_flags(args: argparse.Namespace) -> list[str]:
@@ -1689,6 +1806,11 @@ def _collect_project_flags(args: argparse.Namespace) -> list[str]:
 
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
+    try:
+        default_bin_dir()
+    except ValueError as exc:
+        print(f"[bmad-template] ERROR: {exc}", file=sys.stderr)
+        return 2
     _rescue_prechange_wrapper_shim(raw_argv)
     args = parse_args(raw_argv)
     template_root = args.template_root.resolve()

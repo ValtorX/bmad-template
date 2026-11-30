@@ -38,14 +38,12 @@ All you need is `bmad-sync.cmd` — no Node.js, no Python, no Git pre-install, a
 
 Once `bmad-sync` is on your `PATH` (in a new terminal), it automatically refreshes the template cache and self-updates when newer template releases land:
 
-```cmd
-bmad-sync                        :: install or update the current project
-bmad-sync C:\Source\MyProject    :: install or update a specific project
-bmad-sync bootstrap              :: refresh toolchain, cache, and bmad-sync (CWD untouched)
-bmad-sync update-all             :: update every project you've installed into
-bmad-sync doctor                 :: verify uv, git, Python, cache, and project BMad status
-bmad-sync uninstall              :: remove template-managed files (keeps _bmad-output/)
-```
+- `bmad-sync` — install or update the current project.
+- `bmad-sync C:\Source\MyProject` — install or update a specific project.
+- `bmad-sync bootstrap` — refresh toolchain, cache, and `bmad-sync` without modifying the current directory.
+- `bmad-sync update-all` — update every project you've installed into.
+- `bmad-sync doctor` — verify `uv`, `git`, Python, cache, and project BMad status.
+- `bmad-sync uninstall` — remove template-managed files (keeps `_bmad-output/`).
 
 You can also pass `--mode committed` or `--mode local` explicitly, `--local-rules agents|copilot|none` (in `local` mode; defaults to `agents` when non-interactive), `--non-interactive` for scripts, or `--offline` to skip `git pull` on the cache.
 

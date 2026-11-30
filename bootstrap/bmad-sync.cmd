@@ -81,13 +81,25 @@ if "%BMAD_BIN_DIR:~-1%"=="\" if not "%BMAD_BIN_DIR%"=="\" if not "%BMAD_BIN_DIR:
     goto :trim_bin_slash
 )
 
+set "BMAD_BIN_ABS=0"
+if "%BMAD_BIN_DIR:~0,2%"=="\\" set "BMAD_BIN_ABS=1"
+if "%BMAD_BIN_DIR:~1,2%"==":\" call :check_drive_letter "%BMAD_BIN_DIR:~0,1%"
+if "%BMAD_BIN_DIR:~1,2%"==":/" call :check_drive_letter "%BMAD_BIN_DIR:~0,1%"
+if "%BMAD_BIN_ABS%"=="1" goto :bin_abs_ok
+echo [bmad-template] ERROR: BMAD_BIN_DIR must be an absolute path (got "%BMAD_BIN_DIR%"). 1>&2
+exit /b 2
+:bin_abs_ok
+
 :trim_cache_slash
 if "%BMAD_CACHE_ROOT:~-1%"=="\" if not "%BMAD_CACHE_ROOT%"=="\" if not "%BMAD_CACHE_ROOT:~-2%"==":\" (
     set "BMAD_CACHE_ROOT=%BMAD_CACHE_ROOT:~0,-1%"
     goto :trim_cache_slash
 )
 
+set "BMAD_RUN_ID=%RANDOM%-%RANDOM%"
 set "UV_BIN_DIR=%BMAD_BIN_DIR%"
+set "UV_BIN_SLASH=%UV_BIN_DIR%\"
+if "%UV_BIN_DIR:~-1%"=="\" set "UV_BIN_SLASH=%UV_BIN_DIR%"
 set "PORTABLE_GIT_DIR=%BMAD_CACHE_ROOT%\git"
 set "REPO_DIR=%BMAD_CACHE_ROOT%\repo"
 
@@ -106,10 +118,7 @@ if not exist "%BMAD_CACHE_ROOT%" mkdir "%BMAD_CACHE_ROOT%" >nul 2>&1
 rem ----------------------------------------------------------------------------
 rem 1. Ensure uv is installed (no admin rights required)
 rem ----------------------------------------------------------------------------
-set "UV_EXE="
-for /f "delims=" %%I in ('where uv.exe 2^>nul') do (
-    if not defined UV_EXE set "UV_EXE=%%I"
-)
+call :find_on_path uv.exe "%UV_BIN_SLASH%" UV_EXE
 if not defined UV_EXE if exist "%UV_BIN_DIR%\uv.exe" set "UV_EXE=%UV_BIN_DIR%\uv.exe"
 if defined UV_EXE goto :uv_ready
 
@@ -123,8 +132,8 @@ echo [bmad-template] Installing uv %BMAD_UV_VERSION% to "%UV_BIN_DIR%" (no admin
 if not exist "%UV_BIN_DIR%" mkdir "%UV_BIN_DIR%" >nul 2>&1
 
 if not defined BMAD_UV_URL set "BMAD_UV_URL=https://github.com/astral-sh/uv/releases/download/%BMAD_UV_VERSION%/uv-x86_64-pc-windows-msvc.zip"
-set "UV_ZIP=%BMAD_CACHE_ROOT%\uv-%BMAD_UV_VERSION%.zip"
-set "UV_STAGE=%BMAD_CACHE_ROOT%\uv-stage"
+set "UV_ZIP=%BMAD_CACHE_ROOT%\uv-%BMAD_UV_VERSION%-%BMAD_RUN_ID%.zip"
+set "UV_STAGE=%BMAD_CACHE_ROOT%\uv-stage-%BMAD_RUN_ID%"
 
 curl.exe -fsSL --retry 3 --retry-delay 2 -o "%UV_ZIP%" "%BMAD_UV_URL%"
 if errorlevel 1 (
@@ -179,10 +188,7 @@ set "PATH=%UV_BIN_DIR%;%PATH%"
 rem ----------------------------------------------------------------------------
 rem 2. Ensure git is installed (no admin rights; PortableGit added to user PATH)
 rem ----------------------------------------------------------------------------
-set "BMAD_GIT_EXE="
-for /f "delims=" %%I in ('where git.exe 2^>nul') do (
-    if not defined BMAD_GIT_EXE set "BMAD_GIT_EXE=%%I"
-)
+call :find_on_path git.exe "%PORTABLE_GIT_DIR%\cmd\" BMAD_GIT_EXE
 if defined BMAD_GIT_EXE goto :git_ready
 if not exist "%PORTABLE_GIT_DIR%\cmd\git.exe" goto :install_git
 set "BMAD_GIT_EXE=%PORTABLE_GIT_DIR%\cmd\git.exe"
@@ -199,7 +205,7 @@ if "%OFFLINE_MODE%"=="1" (
 
 echo [bmad-template] Git not found. Installing PortableGit %BMAD_GIT_FILE_VER% to "%PORTABLE_GIT_DIR%" (no admin required)...
 if not defined BMAD_GIT_URL set "BMAD_GIT_URL=https://github.com/git-for-windows/git/releases/download/%BMAD_GIT_TAG%/PortableGit-%BMAD_GIT_FILE_VER%-64-bit.7z.exe"
-set "PORTABLE_GIT_SFX=%BMAD_CACHE_ROOT%\PortableGit-%BMAD_GIT_FILE_VER%-64-bit.7z.exe"
+set "PORTABLE_GIT_SFX=%BMAD_CACHE_ROOT%\PortableGit-%BMAD_GIT_FILE_VER%-64-bit-%BMAD_RUN_ID%.7z.exe"
 
 curl.exe -fsSL --retry 3 --retry-delay 2 -o "%PORTABLE_GIT_SFX%" "%BMAD_GIT_URL%"
 if errorlevel 1 (
@@ -389,10 +395,7 @@ if "%REPO_DIR:~-1%"=="\" if not "%REPO_DIR%"=="\" if not "%REPO_DIR:~-2%"==":\" 
 )
 if "%REPO_DIR:~-1%"=="\" set "REPO_DIR=%REPO_DIR%."
 set "INSTALL_SCRIPT=%REPO_DIR%\installer\install.py"
-set "UV_EXE="
-for /f "delims=" %%I in ('where uv.exe 2^>nul') do (
-    if not defined UV_EXE set "UV_EXE=%%I"
-)
+call :find_on_path uv.exe "%UV_BIN_SLASH%" UV_EXE
 if not defined UV_EXE if exist "%UV_BIN_DIR%\uv.exe" set "UV_EXE=%UV_BIN_DIR%\uv.exe"
 if not defined UV_EXE goto :print_help_fallback
 if not exist "%INSTALL_SCRIPT%" goto :print_help_fallback
@@ -420,10 +423,41 @@ echo   bmad-sync uninstall [target]           Remove template-managed files
 exit /b 0
 
 rem ----------------------------------------------------------------------------
+rem Helper: Find an executable on PATH only (never CWD unless it is the managed dir)
+rem ----------------------------------------------------------------------------
+:find_on_path
+set "FOP_EXE=%~1"
+set "FOP_MANAGED=%~2"
+set "FOP_OUT=%~3"
+set "%FOP_OUT%="
+set "FOP_CWD=%CD%"
+if not "%FOP_CWD:~-1%"=="\" set "FOP_CWD=%FOP_CWD%\"
+for /f "delims=" %%I in ('where "$PATH:%FOP_EXE%" 2^>nul') do call :find_on_path_check "%%I" "%%~dpI"
+goto :eof
+
+:find_on_path_check
+if defined %FOP_OUT% goto :eof
+if /I "%~2"=="%FOP_MANAGED%" goto :find_on_path_accept
+if /I "%~2"=="%FOP_CWD%" goto :eof
+:find_on_path_accept
+set "%FOP_OUT%=%~1"
+goto :eof
+
+rem ----------------------------------------------------------------------------
+rem Helper: Validate drive letter for absolute Windows paths
+rem ----------------------------------------------------------------------------
+:check_drive_letter
+for %%L in (A B C D E F G H I J K L M N O P Q R S T U V W X Y Z) do (
+    if /I "%~1"=="%%L" set "BMAD_BIN_ABS=1"
+)
+goto :eof
+
+rem ----------------------------------------------------------------------------
 rem Helper: Parse bootstrapper flags safely via shift (no wildcard globbing)
 rem ----------------------------------------------------------------------------
 :parse_flags
 if "%~1"=="" goto :eof
+if "%~1"=="--" goto :eof
 if /I "%~1"=="--offline" set "OFFLINE_MODE=1"
 if /I "%~1"=="--no-shim" set "NO_SHIM=1"
 if /I "%~1"=="--help" set "HELP_MODE=1"

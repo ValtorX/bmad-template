@@ -61,7 +61,7 @@ jobs:
           if bmod_path.is_file():
               bmad_ver = tomllib.loads(bmod_path.read_text(encoding="utf-8-sig")).get("bmod", {}).get("version", "unknown")
 
-          download_url = f"https://github.com/{repo}/releases/latest/download/bmad-sync.cmd"
+          download_url = f"https://github.com/{repo}/releases/download/{tag}/bmad-sync.cmd"
           notes = textwrap.dedent(f"""\
               ## Windows Quick Start
 
