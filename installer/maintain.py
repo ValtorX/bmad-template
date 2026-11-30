@@ -222,6 +222,27 @@ def cmd_check(repo_root: Path | None = None) -> int:
     if release_wf.is_file() and "bmad-setup.cmd" in release_wf.read_text(encoding="utf-8-sig").lower():
         errors.append(".github/workflows/release.yml contains stale reference to bmad-setup.cmd")
 
+    # Check required license files exist (exact casing) and are non-empty UTF-8
+    for rel_lic in ("LICENSE", "upstream/LICENSE"):
+        lic_path = root / rel_lic
+        try:
+            cur = root
+            exact_case = True
+            for part in Path(rel_lic).parts:
+                if not cur.is_dir() or part not in os.listdir(cur):
+                    exact_case = False
+                    break
+                cur = cur / part
+            if not exact_case or not lic_path.is_file():
+                errors.append(f"Missing {rel_lic}")
+                continue
+            lic_text = lic_path.read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeDecodeError) as exc:
+            errors.append(f"Unreadable {rel_lic}: {exc}")
+            continue
+        if not lic_text.strip():
+            errors.append(f"Empty {rel_lic}")
+
     # Check skills
     seen_skills: dict[str, str] = {}
     for bucket in ("upstream/skills", "custom-skills"):

@@ -72,6 +72,7 @@ bmad-template/
 │   ├── maintain.py             # Maintainer check & upstream refresh CLI
 │   └── tests/                  # Automated unit & integration tests
 ├── upstream/
+│   ├── LICENSE                 # Verbatim upstream BMad Method MIT & trademark license
 │   ├── skills/                 # Pinned upstream BMad v7 skills snapshot (canonical source)
 │   └── skills-lock.json        # Upstream skill lockfile
 ├── custom-skills/
@@ -82,6 +83,7 @@ bmad-template/
 │   ├── policies/               # Shared policy markdown files referenced via file:
 │   └── agents-rules.md         # Managed block injected into AGENTS.md / local instructions
 ├── AGENTS.md                   # Repo maintainer instructions
+├── LICENSE                     # MIT License for Shared BMad Template
 └── manifest.toml               # Pinned tool versions, defaults, and upstream module sources
 ```
 
@@ -113,3 +115,9 @@ To fork or mirror this template for another organization or Git host (GitHub, Az
 - Update `default_url` in `manifest.toml` and `BMAD_REPO_URL` in `bootstrap/bmad-sync.cmd`.
 - Override at runtime without editing files using `set BMAD_REPO_URL=<git-url>`.
 - If hosting on Azure DevOps for a broad organization, place the template in a dedicated shared project where readers have Basic licenses and Read permission (avoid Deny rules on `Project Collection Valid Users`).
+
+## License
+
+- Template-authored files in this repository are licensed under the **MIT License** — see [`LICENSE`](LICENSE).
+- Vendored upstream BMad Method skills under `upstream/skills/` (from [`bmad-code-org/BMAD-METHOD`](https://github.com/bmad-code-org/BMAD-METHOD)) remain under the **MIT License** by **BMad Code, LLC** — see [`upstream/LICENSE`](upstream/LICENSE) for the verbatim license and trademark notice.
+- This repository is an independent distribution and is not affiliated with or endorsed by BMad Code, LLC.

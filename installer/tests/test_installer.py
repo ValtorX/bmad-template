@@ -75,8 +75,11 @@ def _copy_minimal_template(dst: Path, *, include_extra_skill: bool = True) -> No
     """Create a fast mutable copy of the template for pruning, update-all, and maintain.py tests."""
     dst.mkdir(parents=True, exist_ok=True)
     shutil.copy2(TEMPLATE_ROOT / "manifest.toml", dst / "manifest.toml")
+    shutil.copy2(TEMPLATE_ROOT / "LICENSE", dst / "LICENSE")
     shutil.copytree(TEMPLATE_ROOT / "bootstrap", dst / "bootstrap")
     shutil.copytree(TEMPLATE_ROOT / "customization", dst / "customization")
+    (dst / "upstream").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(TEMPLATE_ROOT / "upstream" / "LICENSE", dst / "upstream" / "LICENSE")
     for core_skill in ("bmad", "bmod-core-tools"):
         shutil.copytree(
             TEMPLATE_ROOT / "upstream" / "skills" / core_skill,
@@ -107,6 +110,13 @@ class InstallerTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
         self.assertIn("PASSED", proc.stdout)
+        root_license = (TEMPLATE_ROOT / "LICENSE").read_text(encoding="utf-8")
+        self.assertIn("MIT License", root_license)
+        self.assertIn("Copyright (c) 2026 Patrick Nadeau", root_license)
+        upstream_license = (TEMPLATE_ROOT / "upstream" / "LICENSE").read_text(encoding="utf-8")
+        self.assertIn("MIT License", upstream_license)
+        self.assertIn("BMad Code, LLC", upstream_license)
+        self.assertIn("TRADEMARK NOTICE:", upstream_license)
 
     def test_maintain_check_catches_errors(self) -> None:
         with tempfile.TemporaryDirectory(prefix="bmad-test-maintain-") as tmp:
@@ -152,6 +162,35 @@ class InstallerTests(unittest.TestCase):
                 self.assertEqual(maintain_mod.cmd_check(tpl), 1)
             self.assertIn("bmad-setup.cmd", err.getvalue())
             rules_path.write_text(orig_rules, encoding="utf-8")
+
+            # 1d. Missing, empty, whitespace-only, and unreadable LICENSE / upstream/LICENSE are rejected
+            for rel_lic in ("LICENSE", "upstream/LICENSE"):
+                lic_path = tpl / rel_lic
+                orig_lic = lic_path.read_bytes()
+
+                lic_path.unlink()
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    self.assertEqual(maintain_mod.cmd_check(tpl), 1)
+                self.assertIn(f"Missing {rel_lic}", err.getvalue())
+
+                for empty_payload in (b"", b"   \n\t\r\n", b"\xef\xbb\xbf  \n"):
+                    lic_path.write_bytes(empty_payload)
+                    err = io.StringIO()
+                    with redirect_stderr(err):
+                        self.assertEqual(maintain_mod.cmd_check(tpl), 1)
+                    self.assertIn(f"Empty {rel_lic}", err.getvalue())
+
+                lic_path.write_bytes(b"BMad\x99\xff\xfe")
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    self.assertEqual(maintain_mod.cmd_check(tpl), 1)
+                self.assertIn(f"Unreadable {rel_lic}", err.getvalue())
+
+                lic_path.write_bytes(orig_lic)
+            buf_lic_ok = io.StringIO()
+            with redirect_stdout(buf_lic_ok), redirect_stderr(buf_lic_ok):
+                self.assertEqual(maintain_mod.cmd_check(tpl), 0, msg=buf_lic_ok.getvalue())
 
             # 2. Missing required manifest key (previously skipped by `if expected`)
             manifest_path = tpl / "manifest.toml"
