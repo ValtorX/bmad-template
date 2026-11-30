@@ -2738,26 +2738,26 @@ class InstallerTests(unittest.TestCase):
             minimal_path = (
                 f"{sysroot}\\System32;{sysroot};{sysroot}\\System32\\WindowsPowerShell\\v1.0"
             )
-            fake_home = tmp_path / "fake-home"
-            fake_localappdata = tmp_path / "fake-localappdata"
-            fake_appdata = tmp_path / "fake-appdata"
-            for d_env in (fake_home, fake_localappdata, fake_appdata):
-                d_env.mkdir(parents=True, exist_ok=True)
-            env_sha = {
-                "SystemRoot": sysroot,
-                "COMSPEC": os.environ.get("COMSPEC", f"{sysroot}\\System32\\cmd.exe"),
-                "PATH": minimal_path,
-                "TEMP": str(tmp_path),
-                "TMP": str(tmp_path),
-                "USERPROFILE": str(fake_home),
-                "LOCALAPPDATA": str(fake_localappdata),
-                "APPDATA": str(fake_appdata),
-                "BMAD_CACHE_ROOT": str(cache_sha),
-                "BMAD_BIN_DIR": str(bin_sha),
-                "BMAD_SKIP_USER_PATH": "1",
-                "BMAD_UV_URL": dummy_zip.as_uri(),
-                "BMAD_UV_SHA256": "0" * 64,
-            }
+            env_sha = os.environ.copy()
+            for env_key in (
+                "BMAD_LOCAL_REPO",
+                "BMAD_RUN_CMD",
+                "BMAD_UV_VERSION",
+                "BMAD_GIT_URL",
+                "BMAD_GIT_SHA256",
+                "BMAD_OFFLINE",
+            ):
+                env_sha.pop(env_key, None)
+            env_sha.update(
+                {
+                    "PATH": minimal_path,
+                    "BMAD_CACHE_ROOT": str(cache_sha),
+                    "BMAD_BIN_DIR": str(bin_sha),
+                    "BMAD_SKIP_USER_PATH": "1",
+                    "BMAD_UV_URL": dummy_zip.as_uri(),
+                    "BMAD_UV_SHA256": "0" * 64,
+                }
+            )
             p_sha = subprocess.run(
                 ["cmd.exe", "/c", str(dl_cmd)],
                 cwd=str(empty_cwd),
