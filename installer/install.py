@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -39,7 +40,7 @@ EXCLUDE_START_MARKER = "# >>> bmad-template (managed; do not edit manually)"
 EXCLUDE_END_MARKER = "# <<< bmad-template"
 
 KEYED_MERGE_FIELDS = ("code", "id")
-SUBCOMMANDS = frozenset({"install", "update-all", "doctor", "uninstall"})
+SUBCOMMANDS = frozenset({"bootstrap", "install", "update-all", "doctor", "uninstall"})
 LOCAL_RULES_TARGETS = ("agents", "copilot", "none")
 
 
@@ -246,6 +247,25 @@ def default_registry_path() -> Path:
     return default_cache_root() / "registry.json"
 
 
+def default_bin_dir() -> Path:
+    env_override = os.environ.get("BMAD_BIN_DIR", "").strip()
+    if env_override:
+        return Path(env_override)
+    return Path.home() / ".local" / "bin"
+
+
+def is_installed_invocation(invoked_script: Path | None, bin_dir: Path | None = None) -> bool:
+    if invoked_script is None:
+        return True
+    installed_path = (bin_dir if bin_dir is not None else default_bin_dir()) / "bmad-sync.cmd"
+    try:
+        if invoked_script.exists() and installed_path.exists():
+            return os.path.samefile(invoked_script, installed_path)
+    except OSError:
+        pass
+    return os.path.normcase(str(invoked_script.resolve())) == os.path.normcase(str(installed_path.resolve()))
+
+
 # --------------------------------------------------------------------------------------
 # State & Registry management
 # --------------------------------------------------------------------------------------
@@ -421,31 +441,155 @@ def update_git_exclude(target: Path, entries: list[str]) -> bool:
     return True
 
 
+def _normalize_crlf_bytes(text: str) -> bytes:
+    return text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n").encode("utf-8")
+
+
+def _normalize_win_path_entry(raw: str) -> str:
+    trimmed = raw.strip().rstrip("\\")
+    if len(trimmed) == 2 and trimmed[0].isalpha() and trimmed[1] == ":":
+        return trimmed + "\\"
+    return trimmed
+
+
+def _path_env_contains(path_env: str | None, directory: Path) -> bool:
+    if not path_env:
+        return False
+    target = _normalize_win_path_entry(str(directory)).lower()
+    for part in path_env.split(os.pathsep):
+        if part and _normalize_win_path_entry(part).lower() == target:
+            return True
+    return False
+
+
+def ensure_user_path_entry(directory: Path) -> bool:
+    """Append directory to persistent Windows User PATH via PowerShell .NET API (never setx)."""
+    if sys.platform != "win32" or os.environ.get("BMAD_SKIP_USER_PATH") == "1":
+        return True
+    ps_cmd = (
+        "$norm = { param($p) $t = $p.TrimEnd('\\'); if ($t -match '^[A-Za-z]:$') { $t + '\\' } else { $t } }; "
+        "$entry = & $norm $env:BMAD_NEW_PATH_ENTRY; "
+        "$cur = [Environment]::GetEnvironmentVariable('Path', 'User'); "
+        "$parts = @(if ($cur) { $cur -split ';' | Where-Object { $_ -ne '' } }); "
+        "$exists = $parts | Where-Object { (& $norm $_).Equals($entry, [System.StringComparison]::OrdinalIgnoreCase) }; "
+        "if (-not $exists) { [Environment]::SetEnvironmentVariable('Path', (($parts + $entry) -join ';'), 'User') }"
+    )
+    env = os.environ.copy()
+    env["BMAD_NEW_PATH_ENTRY"] = str(directory)
+    try:
+        proc = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(
+            f"[bmad-template] Warning: could not update persistent User PATH for '{directory}' ({exc}).",
+            file=sys.stderr,
+        )
+        return False
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+        print(
+            f"[bmad-template] Warning: could not update persistent User PATH for '{directory}' ({detail}).",
+            file=sys.stderr,
+        )
+        return False
+    return True
+
+
+def _build_prechange_upgrade_payload(existing_bytes: bytes, canonical_bytes: bytes) -> bytes | None:
+    """Build an exact-offset CRLF landing-pad upgrade for a running pre-change wrapper shim."""
+    if not os.environ.get("BMAD_RUN_CMD", "").strip():
+        return None
+    if existing_bytes.startswith(b"@echo off\r\ngoto :bmad_sync_main\r\n"):
+        label = b"\r\n:bmad_sync_main\r\n"
+        label_idx = existing_bytes.find(label)
+        if label_idx != -1:
+            return existing_bytes[: label_idx + len(label)] + canonical_bytes
+        return existing_bytes
+    if b"bmad-setup.cmd" not in existing_bytes:
+        return None
+    marker = b'call "%BMAD_RUN_CMD%" %*'
+    idx = existing_bytes.find(marker)
+    if idx == -1:
+        return None
+    line_end = existing_bytes.find(b"\n", idx)
+    if line_end == -1:
+        return None
+    resume_offset = line_end + 1
+    prefix = b"@echo off\r\ngoto :bmad_sync_main\r\n"
+    pad_len = resume_offset - len(prefix)
+    if pad_len < 6:
+        return None
+    pad_chunks: list[bytes] = []
+    rem = pad_len
+    while rem > 86:
+        pad_chunks.append(b"rem " + b"-" * 74 + b"\r\n")
+        rem -= 80
+    pad_chunks.append(b"rem " + b"-" * (rem - 6) + b"\r\n")
+    landing = (
+        b'set "BMAD_EXIT=%ERRORLEVEL%"\r\n'
+        b'del /q "%BMAD_RUN_CMD%" >nul 2>&1\r\n'
+        b"exit /b %BMAD_EXIT%\r\n"
+    )
+    return prefix + b"".join(pad_chunks) + landing + b":bmad_sync_main\r\n" + canonical_bytes
+
+
 def install_path_shim(template_root: Path, bin_dir: Path | None = None) -> Path | None:
-    target_bin = bin_dir if bin_dir is not None else (Path.home() / ".local" / "bin")
+    target_bin = bin_dir if bin_dir is not None else default_bin_dir()
+    source_cmd = template_root / "bootstrap" / "bmad-sync.cmd"
+    if not source_cmd.is_file():
+        print(f"[bmad-template] Warning: bootstrap script not found at {source_cmd}.", file=sys.stderr)
+        return None
     try:
         target_bin.mkdir(parents=True, exist_ok=True)
         shim_path = target_bin / "bmad-sync.cmd"
-        bootstrap_cmd = template_root / "bootstrap" / "bmad-setup.cmd"
-        # Stage a per-run copy in %TEMP% before invoking so `git pull` inside the template
-        # repo never modifies the batch file while cmd.exe is executing it.
-        content = (
-            "@echo off\r\n"
-            "setlocal\r\n"
-            f'set "BMAD_SRC_CMD={bootstrap_cmd}"\r\n'
-            'set "BMAD_RUN_CMD=%TEMP%\\bmad-template-setup-%RANDOM%-%RANDOM%.cmd"\r\n'
-            'copy /y "%BMAD_SRC_CMD%" "%BMAD_RUN_CMD%" >nul || exit /b 1\r\n'
-            'call "%BMAD_RUN_CMD%" %*\r\n'
-            'set "BMAD_EXIT=%ERRORLEVEL%"\r\n'
-            'del /q "%BMAD_RUN_CMD%" >nul 2>&1\r\n'
-            "exit /b %BMAD_EXIT%\r\n"
-        )
-        encoded = content.encode("utf-8")
-        if not shim_path.is_file() or shim_path.read_bytes() != encoded:
-            shim_path.write_text(content, encoding="utf-8", newline="")
+        canonical_bytes = _normalize_crlf_bytes(source_cmd.read_text(encoding="utf-8-sig"))
+        existing_bytes = shim_path.read_bytes() if shim_path.is_file() else None
+        payload = canonical_bytes
+        if existing_bytes is not None:
+            upgraded = _build_prechange_upgrade_payload(existing_bytes, canonical_bytes)
+            if upgraded is not None:
+                payload = upgraded
+        wrote = existing_bytes != payload
+        if wrote:
+            fd, tmp_name = tempfile.mkstemp(prefix=".bmad-sync-", suffix=".tmp", dir=target_bin)
+            tmp_path = Path(tmp_name)
+            fd_owned = True
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    fd_owned = False
+                    handle.write(payload)
+                for attempt in range(3):
+                    try:
+                        os.replace(tmp_path, shim_path)
+                        break
+                    except PermissionError:
+                        if attempt == 2:
+                            raise
+                        time.sleep(0.05)
+            except BaseException:
+                if fd_owned:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                tmp_path.unlink(missing_ok=True)
+                raise
+        if bin_dir is None and sys.platform == "win32" and os.environ.get("BMAD_SKIP_USER_PATH") != "1":
+            orig_path = os.environ.get("BMAD_ORIG_PATH")
+            check_path = orig_path if orig_path is not None else os.environ.get("PATH")
+            if wrote or not _path_env_contains(check_path, target_bin):
+                ensure_user_path_entry(target_bin)
         return shim_path
     except OSError as exc:
-        print(f"[bmad-template] Warning: could not write bmad-sync.cmd shim ({exc}).", file=sys.stderr)
+        print(f"[bmad-template] Warning: could not write bmad-sync.cmd ({exc}).", file=sys.stderr)
         return None
 
 
@@ -892,6 +1036,11 @@ def cmd_install(
     no_shim: bool,
     registry_path: Path,
 ) -> int:
+    if not no_shim:
+        existing_shim = default_bin_dir() / "bmad-sync.cmd"
+        if existing_shim.is_file() or os.environ.get("BMAD_RUN_CMD", "").strip():
+            install_path_shim(template_root)
+
     target = target.resolve()
     if not target.exists():
         print(f"[bmad-template] ERROR: Target directory does not exist: {target}", file=sys.stderr)
@@ -1134,7 +1283,7 @@ def cmd_install(
     }
     write_json_file(state_path, new_state)
 
-    # 9. Record in per-dev registry and install bmad-sync.cmd shim
+    # 9. Record in per-dev registry and install/refresh bmad-sync.cmd
     register_project(registry_path, target, mode=mode)
     shim_path = None if no_shim else install_path_shim(template_root)
 
@@ -1180,12 +1329,38 @@ def cmd_install(
     return 0
 
 
+def cmd_bootstrap(template_root: Path, *, no_shim: bool) -> int:
+    shim_path = None if no_shim else install_path_shim(template_root)
+    if not no_shim and shim_path is None:
+        return 1
+
+    print(
+        f"[bmad-template] Bootstrap complete! Template cache ready at: {template_root} "
+        f"(commit {get_template_commit(template_root)})"
+    )
+    if shim_path is not None:
+        print(f"[bmad-template] Command installed: bmad-sync ({shim_path})")
+        print("[bmad-template] Next steps:")
+        print("  1. Open a new terminal so your updated PATH takes effect.")
+        print("  2. cd into your project folder (e.g. cd C:\\Source\\MyProject).")
+        print("  3. Run: bmad-sync")
+    else:
+        print("[bmad-template] Skipped installing bmad-sync onto PATH (--no-shim).")
+        print("[bmad-template] Next steps:")
+        print("  1. cd into your project folder (e.g. cd C:\\Source\\MyProject).")
+        print("  2. Run bmad-sync.cmd with a target directory or 'install' (e.g. bmad-sync.cmd install).")
+    return 0
+
+
 def cmd_update_all(
     template_root: Path,
     *,
     no_shim: bool,
     registry_path: Path,
 ) -> int:
+    if not no_shim:
+        install_path_shim(template_root)
+
     registry = load_json_file(registry_path)
     projects = registry.get("projects")
     if not isinstance(projects, dict) or not projects:
@@ -1207,7 +1382,7 @@ def cmd_update_all(
                 local_rules_arg=None,
                 project_name_arg=None,
                 non_interactive=True,
-                no_shim=no_shim,
+                no_shim=True,
                 registry_path=registry_path,
             )
         except Exception as exc:
@@ -1222,7 +1397,12 @@ def cmd_uninstall(
     target: Path,
     *,
     registry_path: Path,
+    template_root: Path | None = None,
+    no_shim: bool = False,
 ) -> int:
+    if not no_shim and template_root is not None:
+        install_path_shim(template_root)
+
     target = target.resolve()
     state_path = target / STATE_REL_PATH
     state = load_json_file(state_path)
@@ -1331,7 +1511,16 @@ def _evaluate_setup_status(report: dict[str, Any]) -> list[str]:
     return issues
 
 
-def cmd_doctor(template_root: Path, target: Path | None, registry_path: Path) -> int:
+def cmd_doctor(
+    template_root: Path,
+    target: Path | None,
+    registry_path: Path,
+    *,
+    no_shim: bool = False,
+) -> int:
+    if not no_shim:
+        install_path_shim(template_root)
+
     ok = True
     print("=== Shared BMad Template Doctor ===")
     print(f"Python        : {sys.version.split()[0]} ({sys.executable})")
@@ -1362,8 +1551,9 @@ def cmd_doctor(template_root: Path, target: Path | None, registry_path: Path) ->
             print(f"{tool:<13} : MISSING on PATH")
             ok = False
 
-    shim = Path.home() / ".local" / "bin" / "bmad-sync.cmd"
-    which_shim = shutil.which("bmad-sync")
+    shim = default_bin_dir() / "bmad-sync.cmd"
+    orig_path = os.environ.get("BMAD_ORIG_PATH")
+    which_shim = shutil.which("bmad-sync", path=orig_path if orig_path is not None else None)
     if which_shim:
         print(f"bmad-sync     : OK - {which_shim} (on PATH)")
     elif shim.is_file():
@@ -1445,11 +1635,12 @@ def cmd_doctor(template_root: Path, target: Path | None, registry_path: Path) ->
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        prog="bmad-setup",
+        prog="bmad-sync",
         description="Install or update Shared BMad Template (BMad v7 + custom skills + shared policies).",
     )
     parser.add_argument("--template-root", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--caller-cwd", type=Path, default=Path.cwd())
+    parser.add_argument("--invoked-script", type=Path, default=None, help=argparse.SUPPRESS)
     parser.add_argument("--registry", type=Path, default=None)
     parser.add_argument("--mode", choices=("committed", "local"), default=None)
     parser.add_argument(
@@ -1462,21 +1653,93 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--non-interactive", action="store_true")
     parser.add_argument("--no-shim", action="store_true")
     parser.add_argument("--offline", action="store_true", help="Accepted for bootstrapper pass-through.")
-    parser.add_argument("positionals", nargs="*", help="[install|update-all|doctor|uninstall] [target-dir]")
+    parser.add_argument("positionals", nargs="*", help="[bootstrap|install|update-all|doctor|uninstall] [target-dir]")
     return parser.parse_args(argv)
 
 
+def _rescue_prechange_wrapper_shim(raw_argv: list[str]) -> None:
+    """Upgrade an in-flight pre-change wrapper shim before CLI parsing so --help and exit-2 paths rescue it."""
+    if not os.environ.get("BMAD_RUN_CMD", "").strip():
+        return
+    if any(arg.lower() == "--no-shim" for arg in raw_argv):
+        return
+    tpl_root = Path(__file__).resolve().parents[1]
+    for idx, arg in enumerate(raw_argv):
+        if arg == "--template-root" and idx + 1 < len(raw_argv):
+            tpl_root = Path(raw_argv[idx + 1]).resolve()
+            break
+        if arg.startswith("--template-root="):
+            tpl_root = Path(arg.split("=", 1)[1]).resolve()
+            break
+    install_path_shim(tpl_root)
+
+
+def _collect_project_flags(args: argparse.Namespace) -> list[str]:
+    flags: list[str] = []
+    if args.mode is not None:
+        flags.append(f"--mode {args.mode}")
+    if args.local_rules is not None:
+        flags.append(f"--local-rules {args.local_rules}")
+    if args.project_name is not None:
+        flags.append("--project-name")
+    if args.non_interactive:
+        flags.append("--non-interactive")
+    return flags
+
+
 def main(argv: list[str] | None = None) -> int:
-    args = parse_args(list(sys.argv[1:] if argv is None else argv))
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    _rescue_prechange_wrapper_shim(raw_argv)
+    args = parse_args(raw_argv)
     template_root = args.template_root.resolve()
     caller_cwd = args.caller_cwd.resolve()
     registry_path = args.registry.resolve() if args.registry else default_registry_path()
+    installed_invocation = is_installed_invocation(args.invoked_script)
 
     positionals = list(args.positionals)
     if positionals and positionals[0].lower() in SUBCOMMANDS:
         command = positionals.pop(0).lower()
-    else:
+    elif installed_invocation:
         command = "install"
+    elif positionals:
+        command = "install"
+    else:
+        used_project_flags = _collect_project_flags(args)
+        if used_project_flags:
+            print(
+                f"[bmad-template] ERROR: Project option(s) ({', '.join(used_project_flags)}) cannot be used "
+                "on a downloaded bootstrap-only run without a target directory or 'install' subcommand.\n"
+                "[bmad-template] Run 'bmad-sync' from PATH inside your project folder, or pass a target "
+                "directory / 'install' (e.g. 'bmad-sync.cmd install' or 'bmad-sync.cmd C:\\Path\\To\\Project').",
+                file=sys.stderr,
+            )
+            return 2
+        command = "bootstrap"
+
+    if command == "bootstrap":
+        if positionals:
+            print(
+                f"[bmad-template] ERROR: 'bootstrap' does not accept a target directory ({' '.join(positionals)}). "
+                "Run 'bmad-sync' inside your project folder or pass 'install <target-dir>'.",
+                file=sys.stderr,
+            )
+            return 2
+        bad_flags = _collect_project_flags(args)
+        if bad_flags:
+            print(
+                f"[bmad-template] ERROR: 'bootstrap' does not accept project option(s) ({', '.join(bad_flags)}). "
+                "Run 'bmad-sync' inside your project folder or pass 'install' with a target directory.",
+                file=sys.stderr,
+            )
+            return 2
+        return cmd_bootstrap(template_root, no_shim=args.no_shim)
+
+    if command == "update-all" and positionals:
+        print(
+            f"[bmad-template] ERROR: 'update-all' does not accept a target directory ({' '.join(positionals)}).",
+            file=sys.stderr,
+        )
+        return 2
 
     if len(positionals) > 1:
         print(f"[bmad-template] ERROR: Unexpected extra arguments: {' '.join(positionals[1:])}", file=sys.stderr)
@@ -1504,11 +1767,11 @@ def main(argv: list[str] | None = None) -> int:
             target = caller_cwd
         else:
             target = None
-        return cmd_doctor(template_root, target, registry_path=registry_path)
+        return cmd_doctor(template_root, target, registry_path=registry_path, no_shim=args.no_shim)
 
     if command == "uninstall":
         target = resolve_target(positionals[0]) if positionals else caller_cwd
-        return cmd_uninstall(target, registry_path=registry_path)
+        return cmd_uninstall(target, registry_path=registry_path, template_root=template_root, no_shim=args.no_shim)
 
     target = resolve_target(positionals[0]) if positionals else caller_cwd
     return cmd_install(

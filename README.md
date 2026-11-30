@@ -4,48 +4,44 @@ Shared / inherited BMad v7 distribution, custom skills, shared policies, and zer
 
 ## Quick Start (for developers)
 
-All you need is `bmad-setup.cmd` — no Node.js, no Python, no Git pre-install, and **no admin rights** required.
+All you need is `bmad-sync.cmd` — no Node.js, no Python, no Git pre-install, and **no admin rights** required.
 
-1. Open a terminal in your project folder and run the one-liner (downloads to `%TEMP%` so nothing extra is left in your repo and avoids browser SmartScreen prompts):
+1. Bootstrap once from anywhere (downloads `bmad-sync.cmd` to `%TEMP%` so nothing extra is left in your folder and avoids browser SmartScreen prompts):
 
    **Command Prompt (`cmd`):**
 
    ```cmd
-   curl.exe -fsSLo "%TEMP%\bmad-setup.cmd" https://github.com/ValtorX/bmad-template/releases/latest/download/bmad-setup.cmd && "%TEMP%\bmad-setup.cmd"
+   curl.exe -fsSLo "%TEMP%\bmad-sync.cmd" https://github.com/ValtorX/bmad-template/releases/latest/download/bmad-sync.cmd && "%TEMP%\bmad-sync.cmd"
    ```
 
    **PowerShell:**
 
    ```powershell
-   curl.exe -fsSLo "$env:TEMP\bmad-setup.cmd" https://github.com/ValtorX/bmad-template/releases/latest/download/bmad-setup.cmd; & "$env:TEMP\bmad-setup.cmd"
+   curl.exe -fsSLo "$env:TEMP\bmad-sync.cmd" https://github.com/ValtorX/bmad-template/releases/latest/download/bmad-sync.cmd; if ($LASTEXITCODE -eq 0) { & "$env:TEMP\bmad-sync.cmd" }
    ```
 
-   Or download [`bmad-setup.cmd`](https://github.com/ValtorX/bmad-template/releases/latest/download/bmad-setup.cmd) from the [latest release](https://github.com/ValtorX/bmad-template/releases/latest) (or inspect [`bootstrap/bmad-setup.cmd`](bootstrap/bmad-setup.cmd)) and run:
+   Or download [`bmad-sync.cmd`](https://github.com/ValtorX/bmad-template/releases/latest/download/bmad-sync.cmd) from the [latest release](https://github.com/ValtorX/bmad-template/releases/latest) (or inspect [`bootstrap/bmad-sync.cmd`](bootstrap/bmad-sync.cmd)) and run it.
 
-   ```cmd
-   bmad-setup.cmd
-   bmad-setup.cmd C:\Source\MyProject
-   bmad-setup.cmd C:\Source\MyProject --mode local
-   bmad-setup.cmd C:\Source\MyProject --mode local --local-rules copilot
-   ```
+2. On a downloaded first run with no arguments, `bmad-sync.cmd` leaves your current directory untouched and automatically:
+   - Installs pinned `uv` to `%USERPROFILE%\.local\bin` (added to your user `PATH`).
+   - Installs PortableGit to `%LOCALAPPDATA%\BmadTemplate\git` (added to your user `PATH`) if `git` is not already installed.
+   - Clones this shared template repository into `%LOCALAPPDATA%\BmadTemplate\repo`.
+   - Provisions Python 3.12 via `uv` and installs a self-updating `bmad-sync.cmd` into `%USERPROFILE%\.local\bin` on your user `PATH`.
 
-2. On first run, `bmad-setup.cmd` will automatically:
-   - Install pinned `uv` to `%USERPROFILE%\.local\bin` (added to your user `PATH`).
-   - Install PortableGit to `%LOCALAPPDATA%\BmadTemplate\git` (added to your user `PATH`) if `git` is not already installed.
-   - Clone this shared template repository into `%LOCALAPPDATA%\BmadTemplate\repo`.
-   - Provision Python 3.12 via `uv`, install all pinned BMad v7 + shared custom skills into `.agents/skills/`, run BMad's `setup.py`, apply inherited policies/customizations, and install a `bmad-sync` command on your `PATH`.
+   *(You can also install directly into a target project during the downloaded run by passing a target folder or `install`, e.g. `bmad-sync.cmd C:\Source\MyProject --mode local`.)*
 
-3. Choose the git tracking mode for that project (remembered on future updates):
+3. Open a new terminal, `cd` into your project folder, and run `bmad-sync` to install all pinned BMad v7 + shared custom skills into `.agents/skills/`, run BMad's `setup.py`, apply inherited policies/customizations, and choose the git tracking mode for that project (remembered on future updates):
    - **`committed` (default)** — for projects you own. `.agents/skills/`, `_bmad/`, `_bmad-output/`, and the managed rules block in `AGENTS.md` are ready to commit. `.claude` is locally ignored in `.git/info/exclude` so Claude Code users can optionally create a `.claude` → `.agents` junction without duplicating skill files in Git.
    - **`local`** — for projects you don't own or want to keep out of git. Installed BMad directories (`.agents/`, `_bmad/`, `_bmad-output/`, and `.claude`) are excluded via `.git/info/exclude`. If `AGENTS.md` is absent or untracked, it is written and excluded so `git status` stays clean. If the repo already tracks `AGENTS.md`, interactive installs ask whether to inject the managed shared-rules block into `AGENTS.md` (`[Y/n]`, default — works across AI agents, leaving `AGENTS.md` modified in `git status`), or else write an excluded `.github/instructions/bmad-template.instructions.md` for GitHub Copilot (`[y/N]`), or skip shared rules altogether. Non-interactive/non-TTY fresh installs default to `agents`; pass `--local-rules agents|copilot|none` to choose or switch targets explicitly (remembered on future syncs).
 
-### Updating projects later
+### Using `bmad-sync` on projects
 
-After the first run, `bmad-sync` is on your `PATH` (in a new terminal):
+Once `bmad-sync` is on your `PATH` (in a new terminal), it automatically refreshes the template cache and self-updates when newer template releases land:
 
 ```cmd
-bmad-sync                        :: update the current project
-bmad-sync C:\Source\MyProject    :: update a specific project
+bmad-sync                        :: install or update the current project
+bmad-sync C:\Source\MyProject    :: install or update a specific project
+bmad-sync bootstrap              :: refresh toolchain, cache, and bmad-sync (CWD untouched)
 bmad-sync update-all             :: update every project you've installed into
 bmad-sync doctor                 :: verify uv, git, Python, cache, and project BMad status
 bmad-sync uninstall              :: remove template-managed files (keeps _bmad-output/)
@@ -70,7 +66,7 @@ You can also pass `--mode committed` or `--mode local` explicitly, `--local-rule
 ```text
 bmad-template/
 ├── bootstrap/
-│   └── bmad-setup.cmd          # Single-file Windows bootstrapper
+│   └── bmad-sync.cmd           # Single-file Windows bootstrapper & CLI
 ├── installer/
 │   ├── install.py              # Zero-dependency Python 3.12 installer/updater/doctor
 │   ├── maintain.py             # Maintainer check & upstream refresh CLI
@@ -107,13 +103,13 @@ uv run --no-project --python 3.12 --with pyyaml -m unittest discover -s custom-s
 # Refresh pinned upstream BMad skills (requires Node/npx on maintainer machine only)
 uv run --no-project --python 3.12 installer/maintain.py update-upstream
 
-# Publish a new bmad-setup.cmd GitHub Release (runs checks & attaches CRLF bmad-setup.cmd + SHA-256)
+# Publish a new bmad-sync.cmd GitHub Release (runs checks & attaches CRLF bmad-sync.cmd + SHA-256)
 git tag v1.0.0 && git push origin v1.0.0
 ```
 
 ## Forking & hosting elsewhere
 
 To fork or mirror this template for another organization or Git host (GitHub, Azure DevOps, GitLab, etc.), only the upstream URL needs to change:
-- Update `default_url` in `manifest.toml` and `BMAD_REPO_URL` in `bootstrap/bmad-setup.cmd`.
+- Update `default_url` in `manifest.toml` and `BMAD_REPO_URL` in `bootstrap/bmad-sync.cmd`.
 - Override at runtime without editing files using `set BMAD_REPO_URL=<git-url>`.
 - If hosting on Azure DevOps for a broad organization, place the template in a dedicated shared project where readers have Basic licenses and Read permission (avoid Deny rules on `Project Collection Valid Users`).

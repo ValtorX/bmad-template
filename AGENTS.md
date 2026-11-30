@@ -19,11 +19,11 @@ This repository dogfoods its own BMad installation in **`local` mode** with `--l
 
 ## Key architecture constraints
 
-- **Zero-admin Windows bootstrapper (`bootstrap/bmad-setup.cmd`):**
+- **Zero-admin Windows bootstrapper (`bootstrap/bmad-sync.cmd`):**
   - Must require no admin rights, no pre-installed Node.js, no pre-installed Python, and no pre-installed Git.
   - Bootstraps pinned `uv` via built-in `curl.exe` + `tar.exe` and pinned PortableGit via `curl.exe` + `-y -gm2 -o"..."`, adding both to User `PATH` via PowerShell .NET API (never `setx`).
   - **Never name a batch variable `GIT_DIR`, `GIT_WORK_TREE`, or other Git-reserved env vars** (they leak into child `git` processes).
-  - Keep tool pins and upstream URL in `bootstrap/bmad-setup.cmd` synchronized with `manifest.toml` (`installer/maintain.py check` enforces this).
+  - Keep tool pins and upstream URL in `bootstrap/bmad-sync.cmd` synchronized with `manifest.toml` (`installer/maintain.py check` enforces this).
 - **Zero-dependency Python installer (`installer/install.py`):**
   - Python 3.12+ standard library only (no PyPI packages required at install time).
   - Always delegate `_bmad/` creation/repair to BMad's own `setup.py`; never hand-build `_bmad/scripts/` or `_bmad/config.toml`.
@@ -63,7 +63,7 @@ uv run --no-project --python 3.12 installer\install.py --template-root . --mode 
 <!-- bmad-template:start -->
 ## Shared BMad & Engineering Standards
 
-- **BMad updates:** Never run `npx skills` to install or update BMad skills. BMad skills, custom skills, and shared policies are managed via the shared BMad template — re-run `bmad-sync` (or `bmad-setup.cmd`) to update this project.
+- **BMad updates:** Never run `npx skills` to install or update BMad skills. BMad skills, custom skills, and shared policies are managed via the shared BMad template — re-run `bmad-sync` to update this project.
 - **Managed blocks:** Never hand-edit `AGENTS.md` inside `<!-- bmad-template:start -->` / `<!-- bmad-template:end -->` or `<!-- bmad:context -->` markers. Put project-specific rules outside these markers (or update `bmad-project-context` for the BMad context block).
 - **Project skill overrides:** Put project-specific overrides for inherited BMad skills in `_bmad/custom/project/<skill>.toml` so `bmad-sync` merges them cleanly with inherited defaults instead of overwriting them.
 - **Git safety & commit hygiene:**

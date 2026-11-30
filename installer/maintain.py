@@ -164,41 +164,63 @@ def cmd_check(repo_root: Path | None = None) -> int:
             errors.append(f"Invalid manifest.toml: {exc}")
             manifest = {}
 
-    # Check bootstrap/bmad-setup.cmd pins match manifest.toml
-    cmd_path = root / "bootstrap" / "bmad-setup.cmd"
-    if not cmd_path.is_file():
-        errors.append("Missing bootstrap/bmad-setup.cmd")
-    elif manifest:
-        cmd_text = cmd_path.read_text(encoding="utf-8")
-        tc = manifest.get("toolchain", {}) if isinstance(manifest.get("toolchain"), dict) else {}
-        repo_cfg = manifest.get("repo", {}) if isinstance(manifest.get("repo"), dict) else {}
-        raw_git_ver = str(tc.get("portable_git_version", "")).strip()
-        checks = {
-            "BMAD_UV_VERSION": str(tc.get("uv_version", "")).strip(),
-            "BMAD_UV_SHA256": str(tc.get("uv_sha256", "")).strip(),
-            "BMAD_PYTHON_VERSION": str(tc.get("python_version", "")).strip(),
-            "BMAD_GIT_TAG": f"v{raw_git_ver}" if raw_git_ver else "",
-            "BMAD_GIT_FILE_VER": str(tc.get("portable_git_file_version", "")).strip(),
-            "BMAD_GIT_SHA256": str(tc.get("portable_git_sha256", "")).strip(),
-            "BMAD_REPO_URL": str(repo_cfg.get("default_url", "")).strip(),
-        }
-        for var, expected in checks.items():
-            if not expected:
-                errors.append(f"manifest.toml is missing required value for {var}")
-            elif f'{var}={expected}"' not in cmd_text:
-                errors.append(f"bootstrap/bmad-setup.cmd {var} does not match manifest.toml ({expected})")
+    # Fail if retired bootstrap/bmad-setup.cmd is still present
+    retired_cmd_path = root / "bootstrap" / "bmad-setup.cmd"
+    if retired_cmd_path.exists():
+        errors.append("Retired bootstrap/bmad-setup.cmd must be removed (replaced by bootstrap/bmad-sync.cmd)")
 
-        upstream_cfg = manifest.get("upstream", {})
-        upstream_sources = upstream_cfg.get("sources") if isinstance(upstream_cfg, dict) else None
-        if not isinstance(upstream_sources, list) or not upstream_sources or not all(
-            isinstance(s, str) and s.strip() for s in upstream_sources
-        ):
-            errors.append("manifest.toml [upstream].sources must be a non-empty list of module source strings")
+    # Check bootstrap/bmad-sync.cmd pins, reserved Git vars, and stale bmad-setup.cmd refs
+    cmd_path = root / "bootstrap" / "bmad-sync.cmd"
+    if not cmd_path.is_file():
+        errors.append("Missing bootstrap/bmad-sync.cmd")
+    else:
+        cmd_text = cmd_path.read_text(encoding="utf-8-sig")
+        banned_git_var = re.search(
+            r'(?im)^\s*set\s+"?(GIT_DIR|GIT_WORK_TREE|GIT_INDEX_FILE|GIT_OBJECT_DIRECTORY|GIT_ALTERNATE_OBJECT_DIRECTORIES|GIT_COMMON_DIR)=',
+            cmd_text,
+        )
+        if banned_git_var:
+            errors.append(
+                f"bootstrap/bmad-sync.cmd must not set Git-reserved environment variable {banned_git_var.group(1)}"
+            )
+        if "bmad-setup.cmd" in cmd_text.lower():
+            errors.append("bootstrap/bmad-sync.cmd contains stale reference to bmad-setup.cmd")
+        if manifest:
+            tc = manifest.get("toolchain", {}) if isinstance(manifest.get("toolchain"), dict) else {}
+            repo_cfg = manifest.get("repo", {}) if isinstance(manifest.get("repo"), dict) else {}
+            raw_git_ver = str(tc.get("portable_git_version", "")).strip()
+            checks = {
+                "BMAD_UV_VERSION": str(tc.get("uv_version", "")).strip(),
+                "BMAD_UV_SHA256": str(tc.get("uv_sha256", "")).strip(),
+                "BMAD_PYTHON_VERSION": str(tc.get("python_version", "")).strip(),
+                "BMAD_GIT_TAG": f"v{raw_git_ver}" if raw_git_ver else "",
+                "BMAD_GIT_FILE_VER": str(tc.get("portable_git_file_version", "")).strip(),
+                "BMAD_GIT_SHA256": str(tc.get("portable_git_sha256", "")).strip(),
+                "BMAD_REPO_URL": str(repo_cfg.get("default_url", "")).strip(),
+            }
+            for var, expected in checks.items():
+                if not expected:
+                    errors.append(f"manifest.toml is missing required value for {var}")
+                elif f'{var}={expected}"' not in cmd_text:
+                    errors.append(f"bootstrap/bmad-sync.cmd {var} does not match manifest.toml ({expected})")
+
+            upstream_cfg = manifest.get("upstream", {})
+            upstream_sources = upstream_cfg.get("sources") if isinstance(upstream_cfg, dict) else None
+            if not isinstance(upstream_sources, list) or not upstream_sources or not all(
+                isinstance(s, str) and s.strip() for s in upstream_sources
+            ):
+                errors.append("manifest.toml [upstream].sources must be a non-empty list of module source strings")
 
     # Check customization/agents-rules.md
     rules_path = root / "customization" / "agents-rules.md"
-    if not rules_path.is_file() or not rules_path.read_text(encoding="utf-8").strip():
+    if not rules_path.is_file() or not rules_path.read_text(encoding="utf-8-sig").strip():
         errors.append("Missing or empty customization/agents-rules.md")
+    elif "bmad-setup.cmd" in rules_path.read_text(encoding="utf-8-sig").lower():
+        errors.append("customization/agents-rules.md contains stale reference to bmad-setup.cmd")
+
+    release_wf = root / ".github" / "workflows" / "release.yml"
+    if release_wf.is_file() and "bmad-setup.cmd" in release_wf.read_text(encoding="utf-8-sig").lower():
+        errors.append(".github/workflows/release.yml contains stale reference to bmad-setup.cmd")
 
     # Check skills
     seen_skills: dict[str, str] = {}

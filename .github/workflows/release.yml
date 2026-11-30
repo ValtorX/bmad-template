@@ -30,7 +30,7 @@ jobs:
         shell: pwsh
         run: uv run --no-project --python 3.12 --with pyyaml -m unittest discover -s custom-skills/bmad-goal/scripts/tests -v
 
-      - name: Package CRLF bmad-setup.cmd and release notes
+      - name: Package CRLF bmad-sync.cmd and release notes
         shell: pwsh
         env:
           TAG: ${{ github.ref_name }}
@@ -46,13 +46,13 @@ jobs:
           dist.mkdir(exist_ok=True)
 
           # Normalize to CRLF so cmd.exe goto labels work reliably on Windows
-          raw = Path("bootstrap/bmad-setup.cmd").read_text(encoding="utf-8")
+          raw = Path("bootstrap/bmad-sync.cmd").read_text(encoding="utf-8-sig")
           crlf = raw.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
-          out_cmd = dist / "bmad-setup.cmd"
+          out_cmd = dist / "bmad-sync.cmd"
           out_cmd.write_bytes(crlf.encode("utf-8"))
 
           digest = hashlib.sha256(out_cmd.read_bytes()).hexdigest()
-          (dist / "bmad-setup.cmd.sha256").write_text(f"{digest}  bmad-setup.cmd\n", encoding="utf-8")
+          (dist / "bmad-sync.cmd.sha256").write_text(f"{digest}  bmad-sync.cmd\n", encoding="utf-8")
 
           manifest = tomllib.loads(Path("manifest.toml").read_text(encoding="utf-8-sig"))
           tc = manifest.get("toolchain", {})
@@ -61,35 +61,40 @@ jobs:
           if bmod_path.is_file():
               bmad_ver = tomllib.loads(bmod_path.read_text(encoding="utf-8-sig")).get("bmod", {}).get("version", "unknown")
 
-          download_url = f"https://github.com/{repo}/releases/latest/download/bmad-setup.cmd"
+          download_url = f"https://github.com/{repo}/releases/latest/download/bmad-sync.cmd"
           notes = textwrap.dedent(f"""\
               ## Windows Quick Start
 
-              Download and run the single-file zero-admin bootstrapper inside your project folder:
+              1. Bootstrap once from anywhere (installs `uv`, PortableGit if needed, Python {tc.get("python_version", "3.12")}, the template cache, and `bmad-sync` onto your user `PATH` without modifying your current folder):
 
               **Command Prompt (`cmd`):**
               ```cmd
-              curl.exe -fsSLo "%TEMP%\\bmad-setup.cmd" {download_url} && "%TEMP%\\bmad-setup.cmd"
+              curl.exe -fsSLo "%TEMP%\\bmad-sync.cmd" {download_url} && "%TEMP%\\bmad-sync.cmd"
               ```
 
               **PowerShell:**
               ```powershell
-              curl.exe -fsSLo "$env:TEMP\\bmad-setup.cmd" {download_url}; & "$env:TEMP\\bmad-setup.cmd"
+              curl.exe -fsSLo "$env:TEMP\\bmad-sync.cmd" {download_url}; if ($LASTEXITCODE -eq 0) {{ & "$env:TEMP\\bmad-sync.cmd" }}
               ```
 
-              Or download **`bmad-setup.cmd`** directly from the Assets below to inspect it before running. After the first run, `bmad-sync` is installed on your `PATH` for future updates.
+              2. Open a new terminal, `cd` into your project folder, and run:
+              ```cmd
+              bmad-sync
+              ```
+
+              Or download **`bmad-sync.cmd`** directly from the Assets below to inspect it before running.
 
               ## Pinned toolchain & snapshot at `{tag}`
 
               - **uv:** `{tc.get("uv_version", "unknown")}`
               - **Python (via uv):** `{tc.get("python_version", "unknown")}`
               - **PortableGit:** `{tc.get("portable_git_version", "unknown")}`
-              - **Bundled BMad snapshot:** `v{bmad_ver}` *(note: `bmad-setup.cmd` clones/pulls `main`, so future `bmad-sync` runs automatically pick up newer BMad updates without needing a new `.cmd` release)*
+              - **Bundled BMad snapshot:** `v{bmad_ver}` *(note: `bmad-sync.cmd` clones/pulls `main` and self-updates on future `bmad-sync` runs, so you automatically pick up newer BMad and CLI updates without needing a new `.cmd` release)*
 
               ## Checksum (SHA-256)
 
               ```text
-              {digest}  bmad-setup.cmd
+              {digest}  bmad-sync.cmd
               ```
           """)
           (dist / "release-notes.md").write_text(notes, encoding="utf-8")
@@ -103,8 +108,8 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           gh release create "$env:TAG" `
-            dist/bmad-setup.cmd `
-            dist/bmad-setup.cmd.sha256 `
+            dist/bmad-sync.cmd `
+            dist/bmad-sync.cmd.sha256 `
             --title "$env:TAG" `
             --notes-file dist/release-notes.md `
             --verify-tag
