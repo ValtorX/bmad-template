@@ -185,6 +185,15 @@ def cmd_check(repo_root: Path | None = None) -> int:
             )
         if "bmad-setup.cmd" in cmd_text.lower():
             errors.append("bootstrap/bmad-sync.cmd contains stale reference to bmad-setup.cmd")
+        cmd_unwrapped = re.sub(r"\^\r*\n", "", cmd_text)
+        if re.search(
+            r'(?im)^(?!\s*(?:@?rem(?:[\s.:/]|$)|::)).*(?:PORTABLE_GIT_SFX|\.7z\.exe).*(?<!\S)"?(?:[-/]gm\d+(?=\s|"|$)|-InstallPath(?:=|\s|"|$))',
+            cmd_unwrapped,
+        ):
+            errors.append(
+                "bootstrap/bmad-sync.cmd must not pass unsupported 7zSD switches (-gm*, /gm*, -InstallPath) "
+                "to PortableGit SFX (7zS.sfx stops switch parsing on unknown switches)"
+            )
         if manifest:
             tc = manifest.get("toolchain", {}) if isinstance(manifest.get("toolchain"), dict) else {}
             repo_cfg = manifest.get("repo", {}) if isinstance(manifest.get("repo"), dict) else {}

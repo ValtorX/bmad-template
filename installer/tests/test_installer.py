@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import io
 import json
@@ -146,12 +147,34 @@ class InstallerTests(unittest.TestCase):
             self.assertIn("bmad-setup.cmd", err.getvalue())
             retired_cmd.unlink()
 
-            # 1c. Banned Git-reserved variable in bootstrap/bmad-sync.cmd and stale bmad-setup.cmd in agents-rules.md
+            # 1c. Banned Git-reserved variable and unsupported PortableGit -gm2 switch in bootstrap/bmad-sync.cmd, and stale bmad-setup.cmd in agents-rules.md
             cmd_path.write_text(orig_cmd + '\r\nset "GIT_DIR=C:\\bad"\r\n', encoding="utf-8")
             err = io.StringIO()
             with redirect_stderr(err):
                 self.assertEqual(maintain_mod.cmd_check(tpl), 1)
             self.assertIn("GIT_DIR", err.getvalue())
+            cmd_path.write_text(orig_cmd, encoding="utf-8")
+
+            for bad_variant in (
+                orig_cmd.replace('"-o%PORTABLE_GIT_DIR%"', '-gm2 -o"%PORTABLE_GIT_DIR%"'),
+                orig_cmd.replace('"-o%PORTABLE_GIT_DIR%"', '"-gm2" "-o%PORTABLE_GIT_DIR%"'),
+                orig_cmd.replace('"%PORTABLE_GIT_SFX%" -y "-o%PORTABLE_GIT_DIR%"', '"%PORTABLE_GIT_SFX%" -y ^\n  -gm2 "-o%PORTABLE_GIT_DIR%"'),
+                orig_cmd.replace('"-o%PORTABLE_GIT_DIR%"', '-gm0 "-o%PORTABLE_GIT_DIR%"'),
+                orig_cmd.replace('"-o%PORTABLE_GIT_DIR%"', '-InstallPath="%PORTABLE_GIT_DIR%"'),
+            ):
+                cmd_path.write_text(bad_variant, encoding="utf-8")
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    self.assertEqual(maintain_mod.cmd_check(tpl), 1, msg=bad_variant)
+                self.assertIn("7zSD", err.getvalue())
+            # Comment lines (@rem / rem / ::) mentioning -gm2 alongside PORTABLE_GIT_SFX must not trigger false failures
+            cmd_path.write_text(
+                orig_cmd + "\n@rem Never pass -gm2 to PORTABLE_GIT_SFX\nrem PORTABLE_GIT_SFX -gm2\n:: PORTABLE_GIT_SFX -gm2\n",
+                encoding="utf-8",
+            )
+            ok_buf = io.StringIO()
+            with redirect_stdout(ok_buf), redirect_stderr(ok_buf):
+                self.assertEqual(maintain_mod.cmd_check(tpl), 0, msg=ok_buf.getvalue())
             cmd_path.write_text(orig_cmd, encoding="utf-8")
 
             rules_path = tpl / "customization" / "agents-rules.md"
@@ -2942,6 +2965,8 @@ class InstallerTests(unittest.TestCase):
                 self.assertIn("bmad-sync", combined_gitsha)
                 self.assertNotIn("bmad-setup", combined_gitsha.lower())
                 self.assertEqual(list(cache_gitsha.glob("PortableGit-*.7z.exe")), [])
+                self.assertEqual(list(cache_gitsha.glob("PortableGit-stage-*")), [])
+                self.assertEqual(list(cache_gitsha.rglob("*.7z.exe")), [])
                 self.assertFalse((bin_gitsha / "bmad-sync.cmd").exists())
 
             # 7. --offline with missing repo cache
@@ -3449,6 +3474,715 @@ class InstallerTests(unittest.TestCase):
                 self.assertEqual(p_rel.returncode, 2, msg=f"{bad_bin}: {p_rel.stdout}{p_rel.stderr}")
                 self.assertIn("BMAD_BIN_DIR must be an absolute path", p_rel.stderr)
                 self.assertEqual(list(empty_cwd.iterdir()), [])
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only PortableGit bootstrapper test")
+    def test_bmad_sync_cmd_portablegit_extraction_recovery_spaces_and_idempotency(self) -> None:
+        sysroot = os.environ.get("SystemRoot", r"C:\Windows")
+        csc_exe = Path(sysroot) / "Microsoft.NET" / "Framework64" / "v4.0.30319" / "csc.exe"
+        if not csc_exe.is_file():
+            csc_exe = Path(sysroot) / "Microsoft.NET" / "Framework" / "v4.0.30319" / "csc.exe"
+        real_git = shutil.which("git.exe") or shutil.which("git")
+        real_uv = shutil.which("uv.exe") or shutil.which("uv")
+        if not csc_exe.is_file() or not real_git or not real_uv:
+            self.skipTest("Requires Windows .NET csc.exe, git, and uv on host")
+
+        quote_arg_cs = r"""
+    static string QuoteArg(string a)
+    {
+        if (a.Length == 0) return "\"\"";
+        bool needQuote = false;
+        foreach (char c in a)
+        {
+            if (c == ' ' || c == '\t' || c == '"' || c == '\n' || c == '\v')
+            {
+                needQuote = true;
+                break;
+            }
+        }
+        if (!needQuote) return a;
+        var sb = new StringBuilder();
+        sb.Append('"');
+        int bs = 0;
+        foreach (char c in a)
+        {
+            if (c == '\\') { bs++; }
+            else if (c == '"')
+            {
+                sb.Append('\\', bs * 2 + 1);
+                sb.Append('"');
+                bs = 0;
+            }
+            else
+            {
+                if (bs > 0) { sb.Append('\\', bs); bs = 0; }
+                sb.Append(c);
+            }
+        }
+        if (bs > 0) sb.Append('\\', bs * 2);
+        sb.Append('"');
+        return sb.ToString();
+    }
+"""
+        git_shim_cs = (
+            "using System;\n"
+            "using System.Diagnostics;\n"
+            "using System.Text;\n"
+            "class Program {\n"
+            + quote_arg_cs
+            + r"""
+    static int Main(string[] args)
+    {
+        string realGit = Environment.GetEnvironmentVariable("BMAD_TEST_REAL_GIT");
+        if (string.IsNullOrEmpty(realGit))
+        {
+            Console.Error.WriteLine("BMAD_TEST_REAL_GIT not set");
+            return 99;
+        }
+        var parts = new string[args.Length];
+        for (int i = 0; i < args.Length; i++) parts[i] = QuoteArg(args[i]);
+        var psi = new ProcessStartInfo(realGit, string.Join(" ", parts));
+        psi.UseShellExecute = false;
+        using (var p = Process.Start(psi))
+        {
+            p.WaitForExit();
+            return p.ExitCode;
+        }
+    }
+}
+"""
+        )
+        fake_sfx_cs = r"""using System;
+using System.IO;
+using System.Reflection;
+
+class Program
+{
+    static int Main(string[] args)
+    {
+        string exeDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
+        string outDir = null;
+        foreach (string arg in args)
+        {
+            if (string.Equals(arg, "-y", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            if (arg.Length > 2 && arg.StartsWith("-o", StringComparison.OrdinalIgnoreCase))
+            {
+                outDir = arg.Substring(2);
+                continue;
+            }
+            // Faithful 7zS.sfx behavior: stop parsing switches at first unknown token (e.g. -gm2)
+            break;
+        }
+        if (string.IsNullOrEmpty(outDir))
+        {
+            outDir = Path.Combine(exeDir, "PortableGit");
+        }
+        string logPath = Environment.GetEnvironmentVariable("BMAD_TEST_SFX_LOG");
+        if (!string.IsNullOrEmpty(logPath))
+        {
+            File.AppendAllText(logPath, outDir + " || " + Environment.CommandLine + Environment.NewLine);
+        }
+        if (Environment.GetEnvironmentVariable("BMAD_TEST_SFX_FAIL") == "1")
+        {
+            Directory.CreateDirectory(outDir);
+            File.WriteAllText(Path.Combine(outDir, "partial.tmp"), "partial");
+            Console.Error.WriteLine("Simulated PortableGit SFX extraction failure");
+            return 2;
+        }
+        if (Environment.GetEnvironmentVariable("BMAD_TEST_SFX_NEG_FAIL") == "1")
+        {
+            string negCmdDir = Path.Combine(outDir, "cmd");
+            Directory.CreateDirectory(negCmdDir);
+            File.WriteAllText(Path.Combine(negCmdDir, "git.exe"), "corrupt-partial");
+            Console.Error.WriteLine("Simulated PortableGit SFX negative crash exit");
+            return -1;
+        }
+        if (Environment.GetEnvironmentVariable("BMAD_TEST_SFX_EMPTY") == "1")
+        {
+            Directory.CreateDirectory(outDir);
+            File.WriteAllText(Path.Combine(outDir, "partial.tmp"), "missing git");
+            return 0;
+        }
+        string shimSrc = Environment.GetEnvironmentVariable("BMAD_TEST_GIT_SHIM");
+        if (string.IsNullOrEmpty(shimSrc) || !File.Exists(shimSrc))
+        {
+            Console.Error.WriteLine("BMAD_TEST_GIT_SHIM missing");
+            return 98;
+        }
+        string cmdDir = Path.Combine(outDir, "cmd");
+        Directory.CreateDirectory(cmdDir);
+        File.Copy(shimSrc, Path.Combine(cmdDir, "git.exe"), true);
+        return 0;
+    }
+}
+"""
+        ps_shim_cs = (
+            "using System;\n"
+            "using System.Diagnostics;\n"
+            "using System.IO;\n"
+            "using System.Text;\n"
+            "class Program {\n"
+            + quote_arg_cs
+            + r"""
+    static int Main(string[] args)
+    {
+        string joined = string.Join(" ", args);
+        if (joined.IndexOf("SetEnvironmentVariable", StringComparison.OrdinalIgnoreCase) >= 0)
+        {
+            string entry = joined.IndexOf("BMAD_NEW_PATH_ENTRY", StringComparison.OrdinalIgnoreCase) >= 0
+                ? Environment.GetEnvironmentVariable("BMAD_NEW_PATH_ENTRY")
+                : Environment.GetEnvironmentVariable("NEW_PATH_ENTRY");
+            string logPath = Environment.GetEnvironmentVariable("BMAD_TEST_USER_PATH_LOG");
+            if (entry == null)
+            {
+                Console.Error.WriteLine("ps-shim: missing PATH entry environment variable");
+                return 97;
+            }
+            if (!string.IsNullOrEmpty(logPath))
+            {
+                File.AppendAllText(logPath, entry + Environment.NewLine);
+            }
+            return 0;
+        }
+        string realPs = Environment.GetEnvironmentVariable("BMAD_TEST_REAL_POWERSHELL");
+        if (string.IsNullOrEmpty(realPs))
+        {
+            string sr = Environment.GetEnvironmentVariable("SystemRoot") ?? @"C:\Windows";
+            realPs = Path.Combine(sr, @"System32\WindowsPowerShell\v1.0\powershell.exe");
+        }
+        var parts = new string[args.Length];
+        for (int i = 0; i < args.Length; i++) parts[i] = QuoteArg(args[i]);
+        var psi = new ProcessStartInfo(realPs, string.Join(" ", parts));
+        psi.UseShellExecute = false;
+        using (var p = Process.Start(psi))
+        {
+            p.WaitForExit();
+            return p.ExitCode;
+        }
+    }
+}
+"""
+        )
+
+        def _compile_cs(src_path: Path, out_exe: Path, code: str) -> None:
+            src_path.write_text(code, encoding="utf-8")
+            res = subprocess.run(
+                [str(csc_exe), "/nologo", "/optimize+", f"/out:{out_exe}", str(src_path)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, msg=f"csc failed for {src_path.name}:\n{res.stdout}\n{res.stderr}")
+
+        with tempfile.TemporaryDirectory(prefix="bmad-test-pgit-") as tmp:
+            tmp_path = Path(tmp)
+            stubs_dir = tmp_path / "stubs"
+            stubs_dir.mkdir()
+            ps_shim_dir = tmp_path / "ps-shim"
+            ps_shim_dir.mkdir()
+
+            git_shim_exe = stubs_dir / "git-shim.exe"
+            fake_sfx_exe = stubs_dir / "fake-portablegit.7z.exe"
+            ps_shim_exe = ps_shim_dir / "powershell.exe"
+            _compile_cs(stubs_dir / "git-shim.cs", git_shim_exe, git_shim_cs)
+            _compile_cs(stubs_dir / "fake-portablegit.cs", fake_sfx_exe, fake_sfx_cs)
+            _compile_cs(stubs_dir / "ps-shim.cs", ps_shim_exe, ps_shim_cs)
+            fake_sfx_sha256 = hashlib.sha256(fake_sfx_exe.read_bytes()).hexdigest()
+
+            # Defect reproduction check: prove stub reproduces 7zS.sfx stopping switch parsing at -gm2
+            gm2_probe_dir = tmp_path / "gm2-probe-target"
+            gm2_probe_dir.mkdir()
+            p_gm2 = subprocess.run(
+                [str(fake_sfx_exe), "-y", "-gm2", f"-o{gm2_probe_dir}"],
+                env=dict(os.environ, BMAD_TEST_GIT_SHIM=str(git_shim_exe)),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_gm2.returncode, 0, msg=p_gm2.stdout + p_gm2.stderr)
+            self.assertFalse((gm2_probe_dir / "cmd" / "git.exe").exists())
+            self.assertTrue((stubs_dir / "PortableGit" / "cmd" / "git.exe").is_file())
+            shutil.rmtree(stubs_dir / "PortableGit")
+
+            # Prepare local template remote repo and downloaded bmad-sync.cmd
+            dl_cmd = tmp_path / "bmad-sync.cmd"
+            dl_cmd.write_bytes(
+                BOOTSTRAP_CMD.read_text(encoding="utf-8").replace("\r\n", "\n").replace("\n", "\r\n").encode("utf-8")
+            )
+            remote_repo = tmp_path / "remote-template"
+            _copy_minimal_template(remote_repo, include_extra_skill=False)
+            shutil.copytree(
+                TEMPLATE_ROOT / "installer",
+                remote_repo / "installer",
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "tests"),
+            )
+            init_git_repo(remote_repo)
+            run_git(remote_repo, "add", "-A")
+            run_git(remote_repo, "commit", "-m", "v1")
+
+            empty_cwd = tmp_path / "EmptyCwd"
+            empty_cwd.mkdir()
+            real_ps = Path(sysroot) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+            minimal_path = f"{ps_shim_dir};{sysroot}\\System32;{sysroot};{sysroot}\\System32\\WindowsPowerShell\\v1.0"
+            py_dir = Path(sys.executable).parent
+            if not (py_dir / "git.exe").exists():
+                minimal_path = f"{minimal_path};{py_dir}"
+
+            def _make_env(
+                cache_dir: Path,
+                bin_dir: Path,
+                sfx_log: Path,
+                user_path_log: Path,
+                **overrides: str | None,
+            ) -> dict[str, str]:
+                bin_dir.mkdir(parents=True, exist_ok=True)
+                if not (bin_dir / "uv.exe").is_file():
+                    shutil.copy2(real_uv, bin_dir / "uv.exe")
+                env = os.environ.copy()
+                for k in (
+                    "BMAD_LOCAL_REPO",
+                    "BMAD_RUN_CMD",
+                    "BMAD_UV_VERSION",
+                    "BMAD_UV_URL",
+                    "BMAD_UV_SHA256",
+                    "BMAD_PYTHON_VERSION",
+                    "BMAD_GIT_TAG",
+                    "BMAD_GIT_FILE_VER",
+                    "BMAD_GIT_URL",
+                    "BMAD_GIT_SHA256",
+                    "BMAD_OFFLINE",
+                    "BMAD_SKIP_USER_PATH",
+                    "BMAD_TEST_SFX_FAIL",
+                    "BMAD_TEST_SFX_NEG_FAIL",
+                    "BMAD_TEST_SFX_EMPTY",
+                    "NEW_PATH_ENTRY",
+                    "BMAD_NEW_PATH_ENTRY",
+                    "UV_PYTHON",
+                    "UV_PYTHON_PREFERENCE",
+                ):
+                    env.pop(k, None)
+                env.update(
+                    {
+                        "PATH": minimal_path,
+                        "BMAD_CACHE_ROOT": str(cache_dir),
+                        "BMAD_BIN_DIR": str(bin_dir),
+                        "BMAD_REPO_URL": str(remote_repo),
+                        "BMAD_REPO_BRANCH": "main",
+                        "BMAD_GIT_URL": fake_sfx_exe.as_uri(),
+                        "BMAD_GIT_SHA256": fake_sfx_sha256,
+                        "BMAD_TEST_REAL_GIT": real_git,
+                        "BMAD_TEST_GIT_SHIM": str(git_shim_exe),
+                        "BMAD_TEST_REAL_POWERSHELL": str(real_ps),
+                        "BMAD_TEST_SFX_LOG": str(sfx_log),
+                        "BMAD_TEST_USER_PATH_LOG": str(user_path_log),
+                        "UV_PYTHON_DOWNLOADS": "never",
+                    }
+                )
+                for k, v in overrides.items():
+                    if v is None:
+                        env.pop(k, None)
+                    else:
+                        env[k] = v
+                return env
+
+            def _read_lines(path: Path) -> list[str]:
+                if not path.is_file():
+                    return []
+                return [line.strip() for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+            # Case 1: Default downloaded first run (no subcommand, shims enabled) with Git absent from minimal PATH
+            cache1 = tmp_path / "cache-fresh"
+            bin1 = tmp_path / "bin-fresh"
+            sfx_log1 = tmp_path / "sfx1.log"
+            upath_log1 = tmp_path / "upath1.log"
+            reg1 = tmp_path / "reg1.json"
+            p1 = subprocess.run(
+                ["cmd.exe", "/c", str(dl_cmd), "--registry", str(reg1)],
+                cwd=str(empty_cwd),
+                env=_make_env(cache1, bin1, sfx_log1, upath_log1),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(p1.returncode, 0, msg=p1.stdout + p1.stderr)
+            self.assertIn("Bootstrap complete!", p1.stdout)
+            self.assertIn("PortableGit installed and added to your user PATH.", p1.stdout)
+            self.assertTrue((cache1 / "git" / "cmd" / "git.exe").is_file())
+            self.assertTrue((cache1 / "repo" / ".git").exists())
+            self.assertTrue((bin1 / "bmad-sync.cmd").is_file())
+            self.assertEqual(list(empty_cwd.iterdir()), [])
+            self.assertEqual(list(cache1.rglob("*.7z.exe")), [])
+            self.assertEqual(list(cache1.glob("PortableGit-stage-*")), [])
+            self.assertFalse((cache1 / "PortableGit").exists())
+            sfx_entries1 = _read_lines(sfx_log1)
+            self.assertEqual(len(sfx_entries1), 1)
+            self.assertIn(" -y ", sfx_entries1[0])
+            self.assertIn(f'"-o{cache1 / "git"}"', sfx_entries1[0])
+            self.assertNotIn("-gm2", sfx_entries1[0].lower())
+            self.assertIn(str(cache1 / "git" / "cmd"), _read_lines(upath_log1))
+
+            # Case 2: Recovery from failed v1.0.0 cache (stale <cache>\git + orphaned <cache>\PortableGit)
+            # Also exercises BMAD_GIT_URL override without BMAD_GIT_SHA256 warning branch
+            cache2 = tmp_path / "cache-recover"
+            (cache2 / "git").mkdir(parents=True)
+            (cache2 / "git" / "stale.tmp").write_text("stale partial", encoding="utf-8")
+            (cache2 / "PortableGit" / "cmd").mkdir(parents=True)
+            (cache2 / "PortableGit" / "cmd" / "git.exe").write_bytes(b"orphaned v1.0.0 git")
+            (cache2 / "PortableGit" / "orphan.txt").write_text("leftover", encoding="utf-8")
+            bin2 = tmp_path / "bin-recover"
+            sfx_log2 = tmp_path / "sfx2.log"
+            upath_log2 = tmp_path / "upath2.log"
+            reg2 = tmp_path / "reg2.json"
+            p2 = subprocess.run(
+                ["cmd.exe", "/c", str(dl_cmd), "bootstrap", "--no-shim", "--registry", str(reg2)],
+                cwd=str(empty_cwd),
+                env=_make_env(cache2, bin2, sfx_log2, upath_log2, BMAD_GIT_SHA256=None),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(p2.returncode, 0, msg=p2.stdout + p2.stderr)
+            self.assertIn("skipping SHA-256 check", p2.stdout)
+            self.assertTrue((cache2 / "git" / "cmd" / "git.exe").is_file())
+            self.assertFalse((cache2 / "git" / "stale.tmp").exists())
+            self.assertFalse((cache2 / "PortableGit").exists())
+            self.assertTrue((cache2 / "repo" / ".git").exists())
+            self.assertEqual(list(cache2.rglob("*.7z.exe")), [])
+            self.assertEqual(list(cache2.glob("PortableGit-stage-*")), [])
+            sfx_entries2 = _read_lines(sfx_log2)
+            self.assertEqual(len(sfx_entries2), 1)
+            self.assertIn(f'"-o{cache2 / "git"}"', sfx_entries2[0])
+            self.assertEqual(_read_lines(upath_log2), [])
+
+            # Case 3: Fresh-terminal idempotent re-run reuses <cache>\git\cmd\git.exe without downloading
+            # 3a: Fallback reuse when <cache>\git\cmd is not yet on PATH
+            sfx_log3 = tmp_path / "sfx3.log"
+            upath_log3 = tmp_path / "upath3.log"
+            unreachable_sfx = (tmp_path / "must-not-be-downloaded.7z.exe").as_uri()
+            p3 = subprocess.run(
+                ["cmd.exe", "/c", str(dl_cmd), "bootstrap", "--registry", str(reg2)],
+                cwd=str(empty_cwd),
+                env=_make_env(
+                    cache2,
+                    bin2,
+                    sfx_log3,
+                    upath_log3,
+                    BMAD_GIT_URL=unreachable_sfx,
+                    BMAD_GIT_SHA256="1" * 64,
+                ),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(p3.returncode, 0, msg=p3.stdout + p3.stderr)
+            self.assertEqual(_read_lines(sfx_log3), [])
+            self.assertIn(str(cache2 / "git" / "cmd"), _read_lines(upath_log3))
+
+            # 3b: Actual fresh-terminal case where <cache>\git\cmd is already on PATH (lines 191-192)
+            sfx_log3_onpath = tmp_path / "sfx3-onpath.log"
+            upath_log3_onpath = tmp_path / "upath3-onpath.log"
+            p3_onpath = subprocess.run(
+                ["cmd.exe", "/c", str(dl_cmd), "bootstrap", "--registry", str(reg2)],
+                cwd=str(empty_cwd),
+                env=_make_env(
+                    cache2,
+                    bin2,
+                    sfx_log3_onpath,
+                    upath_log3_onpath,
+                    PATH=f"{cache2 / 'git' / 'cmd'};{minimal_path}",
+                    BMAD_GIT_URL=unreachable_sfx,
+                    BMAD_GIT_SHA256="1" * 64,
+                ),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(p3_onpath.returncode, 0, msg=p3_onpath.stdout + p3_onpath.stderr)
+            self.assertEqual(_read_lines(sfx_log3_onpath), [])
+            self.assertNotIn(str(cache2 / "git" / "cmd"), _read_lines(upath_log3_onpath))
+
+            # 3c/3d: Re-run with BMAD_SKIP_USER_PATH=1 and with --no-shim skips User PATH updates
+            upath_log3_skip = tmp_path / "upath3-skip.log"
+            p3_skip = subprocess.run(
+                ["cmd.exe", "/c", str(dl_cmd), "bootstrap", "--registry", str(reg2)],
+                cwd=str(empty_cwd),
+                env=_make_env(
+                    cache2,
+                    bin2,
+                    sfx_log3,
+                    upath_log3_skip,
+                    BMAD_GIT_URL=unreachable_sfx,
+                    BMAD_SKIP_USER_PATH="1",
+                ),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(p3_skip.returncode, 0, msg=p3_skip.stdout + p3_skip.stderr)
+            self.assertEqual(_read_lines(sfx_log3), [])
+            self.assertEqual(_read_lines(upath_log3_skip), [])
+
+            upath_log3_noshim = tmp_path / "upath3-noshim.log"
+            p3_noshim = subprocess.run(
+                ["cmd.exe", "/c", str(dl_cmd), "bootstrap", "--no-shim", "--registry", str(reg2)],
+                cwd=str(empty_cwd),
+                env=_make_env(
+                    cache2,
+                    bin2,
+                    sfx_log3,
+                    upath_log3_noshim,
+                    BMAD_GIT_URL=unreachable_sfx,
+                ),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(p3_noshim.returncode, 0, msg=p3_noshim.stdout + p3_noshim.stderr)
+            self.assertEqual(_read_lines(sfx_log3), [])
+            self.assertEqual(_read_lines(upath_log3_noshim), [])
+
+            # Case 4: Custom BMAD_CACHE_ROOT with spaces and parentheses + User PATH helper invocation
+            cache4 = tmp_path / "Cache Root (Spaces Test)"
+            bin4 = tmp_path / "bin-spaces"
+            sfx_log4 = tmp_path / "sfx4.log"
+            upath_log4 = tmp_path / "upath4.log"
+            reg4 = tmp_path / "reg4.json"
+            p4 = subprocess.run(
+                ["cmd.exe", "/c", str(dl_cmd), "bootstrap", "--registry", str(reg4)],
+                cwd=str(empty_cwd),
+                env=_make_env(cache4, bin4, sfx_log4, upath_log4),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(p4.returncode, 0, msg=p4.stdout + p4.stderr)
+            self.assertIn("PortableGit installed and added to your user PATH.", p4.stdout)
+            self.assertTrue((cache4 / "git" / "cmd" / "git.exe").is_file())
+            self.assertTrue((cache4 / "repo" / ".git").exists())
+            self.assertEqual(list(cache4.rglob("*.7z.exe")), [])
+            self.assertEqual(list(cache4.glob("PortableGit-stage-*")), [])
+            self.assertFalse((cache4 / "PortableGit").exists())
+            sfx_entries4 = _read_lines(sfx_log4)
+            self.assertEqual(len(sfx_entries4), 1)
+            self.assertIn(f'"-o{cache4 / "git"}"', sfx_entries4[0])
+            self.assertIn(str(cache4 / "git" / "cmd"), _read_lines(upath_log4))
+
+            # Fresh-terminal re-run on the spaces+parens cache exercises :repo_update with parens in BMAD_GIT_EXE and REPO_DIR
+            sfx_log4_rerun = tmp_path / "sfx4-rerun.log"
+            upath_log4_rerun = tmp_path / "upath4-rerun.log"
+            p4_rerun = subprocess.run(
+                ["cmd.exe", "/c", str(dl_cmd), "bootstrap", "--no-shim", "--registry", str(reg4)],
+                cwd=str(empty_cwd),
+                env=_make_env(
+                    cache4,
+                    bin4,
+                    sfx_log4_rerun,
+                    upath_log4_rerun,
+                    BMAD_GIT_URL=unreachable_sfx,
+                    BMAD_GIT_SHA256="1" * 64,
+                ),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(p4_rerun.returncode, 0, msg=p4_rerun.stdout + p4_rerun.stderr)
+            self.assertIn("Bootstrap complete!", p4_rerun.stdout)
+            # Proves CUR_ORIGIN matched BMAD_REPO_URL instead of silently falling through to remote set-url
+            self.assertNotIn("Updating cached template origin URL", p4_rerun.stdout)
+            self.assertNotIn("was unexpected at this time", p4_rerun.stderr)
+            self.assertIn("FETCH_HEAD", p4_rerun.stderr)
+            self.assertEqual(_read_lines(sfx_log4_rerun), [])
+            self.assertEqual(_read_lines(upath_log4_rerun), [])
+
+            # Divergent commit on spaces+parens cache proves CUR_BRANCH matched main and hit :repo_pull_ff (not checkout -B)
+            (remote_repo / "advance.txt").write_text("remote-v2\n", encoding="utf-8")
+            run_git(remote_repo, "add", "advance.txt")
+            run_git(remote_repo, "commit", "-m", "remote-v2")
+            run_git(cache4 / "repo", "config", "user.email", "test@example.com")
+            run_git(cache4 / "repo", "config", "user.name", "Test User")
+            (cache4 / "repo" / "advance.txt").write_text("local-diverge\n", encoding="utf-8")
+            run_git(cache4 / "repo", "add", "advance.txt")
+            run_git(cache4 / "repo", "commit", "-m", "local-diverge")
+            p4_div = subprocess.run(
+                ["cmd.exe", "/c", str(dl_cmd), "bootstrap", "--no-shim", "--registry", str(reg4)],
+                cwd=str(empty_cwd),
+                env=_make_env(
+                    cache4,
+                    bin4,
+                    sfx_log4_rerun,
+                    upath_log4_rerun,
+                    BMAD_GIT_URL=unreachable_sfx,
+                    BMAD_GIT_SHA256="1" * 64,
+                ),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertNotEqual(p4_div.returncode, 0, msg=p4_div.stdout + p4_div.stderr)
+            self.assertIn("could not fast-forward", p4_div.stdout + p4_div.stderr)
+            self.assertNotIn("Updating cached template origin URL", p4_div.stdout)
+
+            # Case 5a: --offline with missing Git exits 1 before downloading
+            cache5a = tmp_path / "cache-offline"
+            bin5a = tmp_path / "bin-offline"
+            sfx_log5a = tmp_path / "sfx5a.log"
+            upath_log5a = tmp_path / "upath5a.log"
+            p5a = subprocess.run(
+                ["cmd.exe", "/c", str(dl_cmd), "bootstrap", "--offline", "--no-shim"],
+                cwd=str(empty_cwd),
+                env=_make_env(cache5a, bin5a, sfx_log5a, upath_log5a),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(p5a.returncode, 1, msg=p5a.stdout + p5a.stderr)
+            self.assertIn("--offline was specified", p5a.stdout + p5a.stderr)
+            self.assertIn("bmad-sync", p5a.stdout + p5a.stderr)
+            self.assertEqual(_read_lines(sfx_log5a), [])
+            self.assertEqual(_read_lines(upath_log5a), [])
+            self.assertFalse((cache5a / "git").exists())
+            self.assertFalse((bin5a / "bmad-sync.cmd").exists())
+            self.assertEqual(list(cache5a.glob("PortableGit-stage-*")), [])
+            self.assertEqual(list(empty_cwd.iterdir()), [])
+
+            # Case 5b: SHA-256 mismatch cleans stage dir + .7z.exe and leaves pre-existing dirs untouched
+            cache5b = tmp_path / "cache-sha-preserve"
+            (cache5b / "PortableGit").mkdir(parents=True)
+            (cache5b / "PortableGit" / "keep.txt").write_text("keep-orphan", encoding="utf-8")
+            (cache5b / "git").mkdir(parents=True)
+            (cache5b / "git" / "keep.txt").write_text("keep-git", encoding="utf-8")
+            bin5b = tmp_path / "bin-sha-preserve"
+            sfx_log5b = tmp_path / "sfx5b.log"
+            upath_log5b = tmp_path / "upath5b.log"
+            p5b = subprocess.run(
+                ["cmd.exe", "/c", str(dl_cmd), "bootstrap", "--no-shim"],
+                cwd=str(empty_cwd),
+                env=_make_env(cache5b, bin5b, sfx_log5b, upath_log5b, BMAD_GIT_SHA256="a" * 64),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(p5b.returncode, 1, msg=p5b.stdout + p5b.stderr)
+            self.assertIn("SHA-256", p5b.stdout + p5b.stderr)
+            self.assertIn("bmad-sync", p5b.stdout + p5b.stderr)
+            self.assertEqual(_read_lines(sfx_log5b), [])
+            self.assertEqual(_read_lines(upath_log5b), [])
+            self.assertEqual(list(cache5b.glob("PortableGit-stage-*")), [])
+            self.assertEqual(list(cache5b.rglob("*.7z.exe")), [])
+            self.assertTrue((cache5b / "PortableGit" / "keep.txt").is_file())
+            self.assertTrue((cache5b / "git" / "keep.txt").is_file())
+            self.assertFalse((bin5b / "bmad-sync.cmd").exists())
+            self.assertEqual(list(empty_cwd.iterdir()), [])
+
+            # Case 5c: Download failure cleans stage dir and leaves pre-existing dirs untouched
+            cache5c = tmp_path / "cache-dl-fail"
+            (cache5c / "PortableGit").mkdir(parents=True)
+            (cache5c / "PortableGit" / "keep.txt").write_text("keep-orphan", encoding="utf-8")
+            bin5c = tmp_path / "bin-dl-fail"
+            sfx_log5c = tmp_path / "sfx5c.log"
+            upath_log5c = tmp_path / "upath5c.log"
+            p5c = subprocess.run(
+                ["cmd.exe", "/c", str(dl_cmd), "bootstrap", "--no-shim"],
+                cwd=str(empty_cwd),
+                env=_make_env(cache5c, bin5c, sfx_log5c, upath_log5c, BMAD_GIT_URL=unreachable_sfx),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(p5c.returncode, 1, msg=p5c.stdout + p5c.stderr)
+            self.assertIn("Failed to download PortableGit", p5c.stdout + p5c.stderr)
+            self.assertEqual(_read_lines(sfx_log5c), [])
+            self.assertEqual(_read_lines(upath_log5c), [])
+            self.assertEqual(list(cache5c.glob("PortableGit-stage-*")), [])
+            self.assertTrue((cache5c / "PortableGit" / "keep.txt").is_file())
+            self.assertFalse((bin5c / "bmad-sync.cmd").exists())
+            self.assertEqual(list(empty_cwd.iterdir()), [])
+
+            # Case 5d: SFX positive non-zero exit cleans both stage dir and partial <cache>\git
+            cache5d = tmp_path / "cache-sfx-fail"
+            bin5d = tmp_path / "bin-sfx-fail"
+            sfx_log5d = tmp_path / "sfx5d.log"
+            upath_log5d = tmp_path / "upath5d.log"
+            p5d = subprocess.run(
+                ["cmd.exe", "/c", str(dl_cmd), "bootstrap", "--no-shim"],
+                cwd=str(empty_cwd),
+                env=_make_env(cache5d, bin5d, sfx_log5d, upath_log5d, BMAD_TEST_SFX_FAIL="1"),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(p5d.returncode, 1, msg=p5d.stdout + p5d.stderr)
+            self.assertIn("Failed to extract PortableGit", p5d.stdout + p5d.stderr)
+            self.assertIn("bmad-sync", p5d.stdout + p5d.stderr)
+            self.assertEqual(len(_read_lines(sfx_log5d)), 1)
+            self.assertEqual(_read_lines(upath_log5d), [])
+            self.assertEqual(list(cache5d.glob("PortableGit-stage-*")), [])
+            self.assertFalse((cache5d / "git").exists())
+            self.assertFalse((bin5d / "bmad-sync.cmd").exists())
+            self.assertEqual(list(empty_cwd.iterdir()), [])
+
+            # Case 5e: SFX negative exit code (-1, e.g. NTSTATUS crash after writing cmd\git.exe) still fails and cleans up
+            cache5e_neg = tmp_path / "cache-sfx-neg-fail"
+            bin5e_neg = tmp_path / "bin-sfx-neg-fail"
+            sfx_log5e_neg = tmp_path / "sfx5e-neg.log"
+            upath_log5e_neg = tmp_path / "upath5e-neg.log"
+            p5e_neg = subprocess.run(
+                ["cmd.exe", "/c", str(dl_cmd), "bootstrap", "--no-shim"],
+                cwd=str(empty_cwd),
+                env=_make_env(cache5e_neg, bin5e_neg, sfx_log5e_neg, upath_log5e_neg, BMAD_TEST_SFX_NEG_FAIL="1"),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(p5e_neg.returncode, 1, msg=p5e_neg.stdout + p5e_neg.stderr)
+            self.assertIn("Failed to extract PortableGit", p5e_neg.stdout + p5e_neg.stderr)
+            self.assertEqual(len(_read_lines(sfx_log5e_neg)), 1)
+            self.assertEqual(_read_lines(upath_log5e_neg), [])
+            self.assertEqual(list(cache5e_neg.glob("PortableGit-stage-*")), [])
+            self.assertFalse((cache5e_neg / "git").exists())
+            self.assertFalse((bin5e_neg / "bmad-sync.cmd").exists())
+            self.assertEqual(list(empty_cwd.iterdir()), [])
+
+            # Case 5f: SFX exit 0 without producing cmd\git.exe cleans both stage dir and partial <cache>\git
+            cache5e = tmp_path / "cache-sfx-empty"
+            bin5e = tmp_path / "bin-sfx-empty"
+            sfx_log5e = tmp_path / "sfx5e.log"
+            upath_log5e = tmp_path / "upath5e.log"
+            p5e = subprocess.run(
+                ["cmd.exe", "/c", str(dl_cmd), "bootstrap", "--no-shim"],
+                cwd=str(empty_cwd),
+                env=_make_env(cache5e, bin5e, sfx_log5e, upath_log5e, BMAD_TEST_SFX_EMPTY="1"),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(p5e.returncode, 1, msg=p5e.stdout + p5e.stderr)
+            self.assertIn("git.exe was not found", p5e.stdout + p5e.stderr)
+            self.assertIn("bmad-sync", p5e.stdout + p5e.stderr)
+            self.assertEqual(len(_read_lines(sfx_log5e)), 1)
+            self.assertEqual(_read_lines(upath_log5e), [])
+            self.assertEqual(list(cache5e.glob("PortableGit-stage-*")), [])
+            self.assertFalse((cache5e / "git").exists())
+            self.assertFalse((bin5e / "bmad-sync.cmd").exists())
+            self.assertEqual(list(empty_cwd.iterdir()), [])
 
 
 if __name__ == "__main__":

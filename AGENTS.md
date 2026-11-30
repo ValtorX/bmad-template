@@ -21,7 +21,7 @@ This repository dogfoods its own BMad installation in **`local` mode** with `--l
 
 - **Zero-admin Windows bootstrapper (`bootstrap/bmad-sync.cmd`):**
   - Must require no admin rights, no pre-installed Node.js, no pre-installed Python, and no pre-installed Git.
-  - Bootstraps pinned `uv` via built-in `curl.exe` + `tar.exe` and pinned PortableGit via `curl.exe` + `-y -gm2 -o"..."`, adding both to User `PATH` via PowerShell .NET API (never `setx`).
+  - Bootstraps pinned `uv` via built-in `curl.exe` + `tar.exe` and pinned PortableGit via `curl.exe` + `-y "-o..."`, adding both to User `PATH` via PowerShell .NET API (never `setx`).
   - **Never name a batch variable `GIT_DIR`, `GIT_WORK_TREE`, or other Git-reserved env vars** (they leak into child `git` processes).
   - Keep tool pins and upstream URL in `bootstrap/bmad-sync.cmd` synchronized with `manifest.toml` (`installer/maintain.py check` enforces this).
 - **Zero-dependency Python installer (`installer/install.py`):**

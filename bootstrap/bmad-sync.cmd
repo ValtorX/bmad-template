@@ -205,13 +205,21 @@ if "%OFFLINE_MODE%"=="1" (
 
 echo [bmad-template] Git not found. Installing PortableGit %BMAD_GIT_FILE_VER% to "%PORTABLE_GIT_DIR%" (no admin required)...
 if not defined BMAD_GIT_URL set "BMAD_GIT_URL=https://github.com/git-for-windows/git/releases/download/%BMAD_GIT_TAG%/PortableGit-%BMAD_GIT_FILE_VER%-64-bit.7z.exe"
-set "PORTABLE_GIT_SFX=%BMAD_CACHE_ROOT%\PortableGit-%BMAD_GIT_FILE_VER%-64-bit-%BMAD_RUN_ID%.7z.exe"
+set "PORTABLE_GIT_STAGE=%BMAD_CACHE_ROOT%\PortableGit-stage-%BMAD_RUN_ID%"
+set "PORTABLE_GIT_SFX=%PORTABLE_GIT_STAGE%\PortableGit-%BMAD_GIT_FILE_VER%-64-bit.7z.exe"
+if exist "%PORTABLE_GIT_STAGE%" rmdir /s /q "%PORTABLE_GIT_STAGE%" >nul 2>&1
+mkdir "%PORTABLE_GIT_STAGE%" >nul 2>&1
+if not exist "%PORTABLE_GIT_STAGE%\." (
+    echo [bmad-template] ERROR: Failed to create PortableGit staging directory "%PORTABLE_GIT_STAGE%".
+    echo [bmad-template] Check permissions on "%BMAD_CACHE_ROOT%" and re-run bmad-sync.
+    exit /b 1
+)
 
 curl.exe -fsSL --retry 3 --retry-delay 2 -o "%PORTABLE_GIT_SFX%" "%BMAD_GIT_URL%"
 if errorlevel 1 (
     echo [bmad-template] ERROR: Failed to download PortableGit from "%BMAD_GIT_URL%".
     echo [bmad-template] Check your network/proxy settings or set BMAD_GIT_URL to an internal mirror, then re-run bmad-sync.
-    del /q "%PORTABLE_GIT_SFX%" >nul 2>&1
+    rmdir /s /q "%PORTABLE_GIT_STAGE%" >nul 2>&1
     exit /b 1
 )
 
@@ -221,24 +229,43 @@ if not defined BMAD_GIT_SHA256 (
 )
 call :verify_sha256 "%PORTABLE_GIT_SFX%" "%BMAD_GIT_SHA256%"
 if errorlevel 1 (
-    del /q "%PORTABLE_GIT_SFX%" >nul 2>&1
+    rmdir /s /q "%PORTABLE_GIT_STAGE%" >nul 2>&1
     exit /b 1
 )
 :git_sha_done
 
-if not exist "%PORTABLE_GIT_DIR%" mkdir "%PORTABLE_GIT_DIR%" >nul 2>&1
-"%PORTABLE_GIT_SFX%" -y -gm2 -o"%PORTABLE_GIT_DIR%"
-if errorlevel 1 (
-    echo [bmad-template] ERROR: Failed to extract PortableGit to "%PORTABLE_GIT_DIR%".
-    echo [bmad-template] Re-run bmad-sync or check BMAD_GIT_URL.
-    del /q "%PORTABLE_GIT_SFX%" >nul 2>&1
+if exist "%BMAD_CACHE_ROOT%\PortableGit" rmdir /s /q "%BMAD_CACHE_ROOT%\PortableGit" >nul 2>&1
+if exist "%PORTABLE_GIT_DIR%" (
+    rmdir /s /q "%PORTABLE_GIT_DIR%" >nul 2>&1
+    if exist "%PORTABLE_GIT_DIR%" if not exist "%PORTABLE_GIT_DIR%\." del /f /q "%PORTABLE_GIT_DIR%" >nul 2>&1
+)
+if exist "%PORTABLE_GIT_DIR%" (
+    echo [bmad-template] ERROR: Failed to clear existing "%PORTABLE_GIT_DIR%" before extraction.
+    echo [bmad-template] Close any process using "%PORTABLE_GIT_DIR%" and re-run bmad-sync.
+    rmdir /s /q "%PORTABLE_GIT_STAGE%" >nul 2>&1
     exit /b 1
 )
-del /q "%PORTABLE_GIT_SFX%" >nul 2>&1
+mkdir "%PORTABLE_GIT_DIR%" >nul 2>&1
+if not exist "%PORTABLE_GIT_DIR%\." (
+    echo [bmad-template] ERROR: Failed to create PortableGit directory "%PORTABLE_GIT_DIR%".
+    echo [bmad-template] Check permissions on "%BMAD_CACHE_ROOT%" and re-run bmad-sync.
+    rmdir /s /q "%PORTABLE_GIT_STAGE%" >nul 2>&1
+    exit /b 1
+)
+"%PORTABLE_GIT_SFX%" -y "-o%PORTABLE_GIT_DIR%"
+if not "%ERRORLEVEL%"=="0" (
+    echo [bmad-template] ERROR: Failed to extract PortableGit to "%PORTABLE_GIT_DIR%".
+    echo [bmad-template] Re-run bmad-sync or check BMAD_GIT_URL.
+    rmdir /s /q "%PORTABLE_GIT_STAGE%" >nul 2>&1
+    rmdir /s /q "%PORTABLE_GIT_DIR%" >nul 2>&1
+    exit /b 1
+)
+rmdir /s /q "%PORTABLE_GIT_STAGE%" >nul 2>&1
 
 if not exist "%PORTABLE_GIT_DIR%\cmd\git.exe" (
     echo [bmad-template] ERROR: git.exe was not found in "%PORTABLE_GIT_DIR%\cmd" after extraction.
     echo [bmad-template] Re-run bmad-sync or check BMAD_GIT_URL.
+    rmdir /s /q "%PORTABLE_GIT_DIR%" >nul 2>&1
     exit /b 1
 )
 
@@ -294,7 +321,7 @@ if "%OFFLINE_MODE%"=="1" (
 
 echo [bmad-template] Updating shared BMad template cache...
 set "CUR_ORIGIN="
-for /f "delims=" %%U in ('""%BMAD_GIT_EXE%" -C "%REPO_DIR%" remote get-url origin" 2^>nul') do (
+for /f "delims=" %%U in ('""%%BMAD_GIT_EXE%%" -C "%%REPO_DIR%%" remote get-url origin" 2^>nul') do (
     if not defined CUR_ORIGIN set "CUR_ORIGIN=%%U"
 )
 if /I "%CUR_ORIGIN%"=="%BMAD_REPO_URL%" goto :origin_ready
@@ -313,7 +340,7 @@ if errorlevel 1 (
     exit /b 1
 )
 set "CUR_BRANCH="
-for /f "delims=" %%B in ('""%BMAD_GIT_EXE%" -C "%REPO_DIR%" rev-parse --abbrev-ref HEAD" 2^>nul') do (
+for /f "delims=" %%B in ('""%%BMAD_GIT_EXE%%" -C "%%REPO_DIR%%" rev-parse --abbrev-ref HEAD" 2^>nul') do (
     if not defined CUR_BRANCH set "CUR_BRANCH=%%B"
 )
 if /I "%CUR_BRANCH%"=="%BMAD_REPO_BRANCH%" goto :repo_pull_ff
