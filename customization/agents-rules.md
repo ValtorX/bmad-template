@@ -1,6 +1,6 @@
 ## Shared BMad & Engineering Standards
 
-- **BMad updates:** Never run `npx skills` to install or update BMad skills. BMad skills, custom skills, and shared policies are managed via the shared BMad template — re-run `bmad-sync` (or `bmad-setup.cmd`) to update this project.
+- **BMad updates:** Never run `npx skills` to install or update BMad skills. BMad skills, custom skills, and shared policies are managed via the shared BMad template — re-run `bmad-sync` to update this project.
 - **Managed blocks:** Never hand-edit `AGENTS.md` inside `<!-- bmad-template:start -->` / `<!-- bmad-template:end -->` or `<!-- bmad:context -->` markers. Put project-specific rules outside these markers (or update `bmad-project-context` for the BMad context block).
 - **Project skill overrides:** Put project-specific overrides for inherited BMad skills in `_bmad/custom/project/<skill>.toml` so `bmad-sync` merges them cleanly with inherited defaults instead of overwriting them.
 - **Git safety & commit hygiene:**

@@ -1,5 +1,5 @@
 # Shared BMad template pinned toolchain and payload manifest.
-# Maintainers bump versions here (and update bootstrap/bmad-setup.cmd when changing uv/git pins).
+# Maintainers bump versions here (and update bootstrap/bmad-sync.cmd when changing uv/git pins).
 
 [repo]
 name = "bmad-template"

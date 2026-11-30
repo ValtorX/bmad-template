@@ -76,30 +76,77 @@ def _check_dogfood_sync(repo_root: Path, seen_skills: dict[str, str], errors: li
                 except tomllib.TOMLDecodeError as exc:
                     errors.append(f"Dogfood drift: invalid TOML in _bmad/custom/{src.name}: {exc}")
 
-    # 4. Managed rules block (AGENTS.md or local_rules_file in local mode) must match customization/agents-rules.md
+    # 4. Managed rules block (AGENTS.md or local Copilot instructions) must match customization/agents-rules.md
     rules_src = repo_root / "customization" / "agents-rules.md"
-    rules_rel = "AGENTS.md"
+    rules_rel: str | None = "AGENTS.md"
     try:
         state_data = json.loads(state_path.read_text(encoding="utf-8"))
-        if isinstance(state_data, dict) and isinstance(state_data.get("local_rules_file"), str) and state_data["local_rules_file"]:
-            rules_rel = state_data["local_rules_file"]
+        if isinstance(state_data, dict):
+            state_mode = state_data.get("mode")
+            local_target = state_data.get("local_rules_target")
+            local_file = state_data.get("local_rules_file")
+            if state_mode == "committed":
+                rules_rel = "AGENTS.md"
+            elif state_mode == "local":
+                if local_target is not None:
+                    if local_target == "none":
+                        rules_rel = None
+                    elif local_target == "copilot":
+                        rules_rel = ".github/instructions/bmad-template.instructions.md"
+                    elif local_target == "agents":
+                        rules_rel = "AGENTS.md"
+                    else:
+                        errors.append(
+                            f"Dogfood drift: invalid local_rules_target {local_target!r} "
+                            "in _bmad/.bmad-template-state.json (re-run self-sync)"
+                        )
+                        rules_rel = None
+                elif isinstance(local_file, str) and local_file:
+                    rules_rel = local_file
+            elif isinstance(local_file, str) and local_file:
+                rules_rel = local_file
     except (OSError, json.JSONDecodeError):
         pass
-    rules_target = repo_root / rules_rel
-    if rules_src.is_file():
+    if rules_rel is not None and rules_src.is_file():
+        rules_target = repo_root / rules_rel
         if not rules_target.is_file():
             errors.append(f"Dogfood drift: missing {rules_rel} (re-run self-sync)")
         else:
             expected_block = (
                 "<!-- bmad-template:start -->\n"
-                + rules_src.read_text(encoding="utf-8").strip()
+                + rules_src.read_text(encoding="utf-8-sig").strip()
                 + "\n<!-- bmad-template:end -->"
             )
-            target_text = rules_target.read_text(encoding="utf-8").replace("\r\n", "\n")
+            target_text = rules_target.read_text(encoding="utf-8-sig").replace("\r\n", "\n")
             if expected_block not in target_text:
-                errors.append(
-                    f"Dogfood drift: {rules_rel} managed block differs from customization/agents-rules.md (re-run self-sync)"
+                already_reported = rules_rel == "AGENTS.md" and any(
+                    "AGENTS.md managed block differs" in e for e in errors
                 )
+                if not already_reported:
+                    errors.append(
+                        f"Dogfood drift: {rules_rel} managed block differs from customization/agents-rules.md "
+                        "(re-run self-sync)"
+                    )
+
+
+def _check_committed_agents_block(repo_root: Path, errors: list[str]) -> None:
+    """Validate committed AGENTS.md managed block whenever present (even on clean CI checkouts)."""
+    rules_src = repo_root / "customization" / "agents-rules.md"
+    agents_path = repo_root / "AGENTS.md"
+    if not rules_src.is_file() or not agents_path.is_file():
+        return
+    target_text = agents_path.read_text(encoding="utf-8-sig").replace("\r\n", "\n")
+    if "<!-- bmad-template:start -->" not in target_text and "<!-- bmad-template:end -->" not in target_text:
+        return
+    expected_block = (
+        "<!-- bmad-template:start -->\n"
+        + rules_src.read_text(encoding="utf-8-sig").strip()
+        + "\n<!-- bmad-template:end -->"
+    )
+    if expected_block not in target_text:
+        errors.append(
+            "AGENTS.md managed block differs from customization/agents-rules.md (re-run self-sync)"
+        )
 
 
 def cmd_check(repo_root: Path | None = None) -> int:
@@ -117,41 +164,84 @@ def cmd_check(repo_root: Path | None = None) -> int:
             errors.append(f"Invalid manifest.toml: {exc}")
             manifest = {}
 
-    # Check bootstrap/bmad-setup.cmd pins match manifest.toml
-    cmd_path = root / "bootstrap" / "bmad-setup.cmd"
-    if not cmd_path.is_file():
-        errors.append("Missing bootstrap/bmad-setup.cmd")
-    elif manifest:
-        cmd_text = cmd_path.read_text(encoding="utf-8")
-        tc = manifest.get("toolchain", {}) if isinstance(manifest.get("toolchain"), dict) else {}
-        repo_cfg = manifest.get("repo", {}) if isinstance(manifest.get("repo"), dict) else {}
-        raw_git_ver = str(tc.get("portable_git_version", "")).strip()
-        checks = {
-            "BMAD_UV_VERSION": str(tc.get("uv_version", "")).strip(),
-            "BMAD_UV_SHA256": str(tc.get("uv_sha256", "")).strip(),
-            "BMAD_PYTHON_VERSION": str(tc.get("python_version", "")).strip(),
-            "BMAD_GIT_TAG": f"v{raw_git_ver}" if raw_git_ver else "",
-            "BMAD_GIT_FILE_VER": str(tc.get("portable_git_file_version", "")).strip(),
-            "BMAD_GIT_SHA256": str(tc.get("portable_git_sha256", "")).strip(),
-            "BMAD_REPO_URL": str(repo_cfg.get("default_url", "")).strip(),
-        }
-        for var, expected in checks.items():
-            if not expected:
-                errors.append(f"manifest.toml is missing required value for {var}")
-            elif f'{var}={expected}"' not in cmd_text:
-                errors.append(f"bootstrap/bmad-setup.cmd {var} does not match manifest.toml ({expected})")
+    # Fail if retired bootstrap/bmad-setup.cmd is still present
+    retired_cmd_path = root / "bootstrap" / "bmad-setup.cmd"
+    if retired_cmd_path.exists():
+        errors.append("Retired bootstrap/bmad-setup.cmd must be removed (replaced by bootstrap/bmad-sync.cmd)")
 
-        upstream_cfg = manifest.get("upstream", {})
-        upstream_sources = upstream_cfg.get("sources") if isinstance(upstream_cfg, dict) else None
-        if not isinstance(upstream_sources, list) or not upstream_sources or not all(
-            isinstance(s, str) and s.strip() for s in upstream_sources
-        ):
-            errors.append("manifest.toml [upstream].sources must be a non-empty list of module source strings")
+    # Check bootstrap/bmad-sync.cmd pins, reserved Git vars, and stale bmad-setup.cmd refs
+    cmd_path = root / "bootstrap" / "bmad-sync.cmd"
+    if not cmd_path.is_file():
+        errors.append("Missing bootstrap/bmad-sync.cmd")
+    else:
+        cmd_text = cmd_path.read_text(encoding="utf-8-sig")
+        banned_git_var = re.search(
+            r'(?im)^\s*set\s+"?(GIT_DIR|GIT_WORK_TREE|GIT_INDEX_FILE|GIT_OBJECT_DIRECTORY|GIT_ALTERNATE_OBJECT_DIRECTORIES|GIT_COMMON_DIR)=',
+            cmd_text,
+        )
+        if banned_git_var:
+            errors.append(
+                f"bootstrap/bmad-sync.cmd must not set Git-reserved environment variable {banned_git_var.group(1)}"
+            )
+        if "bmad-setup.cmd" in cmd_text.lower():
+            errors.append("bootstrap/bmad-sync.cmd contains stale reference to bmad-setup.cmd")
+        if manifest:
+            tc = manifest.get("toolchain", {}) if isinstance(manifest.get("toolchain"), dict) else {}
+            repo_cfg = manifest.get("repo", {}) if isinstance(manifest.get("repo"), dict) else {}
+            raw_git_ver = str(tc.get("portable_git_version", "")).strip()
+            checks = {
+                "BMAD_UV_VERSION": str(tc.get("uv_version", "")).strip(),
+                "BMAD_UV_SHA256": str(tc.get("uv_sha256", "")).strip(),
+                "BMAD_PYTHON_VERSION": str(tc.get("python_version", "")).strip(),
+                "BMAD_GIT_TAG": f"v{raw_git_ver}" if raw_git_ver else "",
+                "BMAD_GIT_FILE_VER": str(tc.get("portable_git_file_version", "")).strip(),
+                "BMAD_GIT_SHA256": str(tc.get("portable_git_sha256", "")).strip(),
+                "BMAD_REPO_URL": str(repo_cfg.get("default_url", "")).strip(),
+            }
+            for var, expected in checks.items():
+                if not expected:
+                    errors.append(f"manifest.toml is missing required value for {var}")
+                elif f'{var}={expected}"' not in cmd_text:
+                    errors.append(f"bootstrap/bmad-sync.cmd {var} does not match manifest.toml ({expected})")
+
+            upstream_cfg = manifest.get("upstream", {})
+            upstream_sources = upstream_cfg.get("sources") if isinstance(upstream_cfg, dict) else None
+            if not isinstance(upstream_sources, list) or not upstream_sources or not all(
+                isinstance(s, str) and s.strip() for s in upstream_sources
+            ):
+                errors.append("manifest.toml [upstream].sources must be a non-empty list of module source strings")
 
     # Check customization/agents-rules.md
     rules_path = root / "customization" / "agents-rules.md"
-    if not rules_path.is_file() or not rules_path.read_text(encoding="utf-8").strip():
+    if not rules_path.is_file() or not rules_path.read_text(encoding="utf-8-sig").strip():
         errors.append("Missing or empty customization/agents-rules.md")
+    elif "bmad-setup.cmd" in rules_path.read_text(encoding="utf-8-sig").lower():
+        errors.append("customization/agents-rules.md contains stale reference to bmad-setup.cmd")
+
+    release_wf = root / ".github" / "workflows" / "release.yml"
+    if release_wf.is_file() and "bmad-setup.cmd" in release_wf.read_text(encoding="utf-8-sig").lower():
+        errors.append(".github/workflows/release.yml contains stale reference to bmad-setup.cmd")
+
+    # Check required license files exist (exact casing) and are non-empty UTF-8
+    for rel_lic in ("LICENSE", "upstream/LICENSE"):
+        lic_path = root / rel_lic
+        try:
+            cur = root
+            exact_case = True
+            for part in Path(rel_lic).parts:
+                if not cur.is_dir() or part not in os.listdir(cur):
+                    exact_case = False
+                    break
+                cur = cur / part
+            if not exact_case or not lic_path.is_file():
+                errors.append(f"Missing {rel_lic}")
+                continue
+            lic_text = lic_path.read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeDecodeError) as exc:
+            errors.append(f"Unreadable {rel_lic}: {exc}")
+            continue
+        if not lic_text.strip():
+            errors.append(f"Empty {rel_lic}")
 
     # Check skills
     seen_skills: dict[str, str] = {}
@@ -209,6 +299,7 @@ def cmd_check(repo_root: Path | None = None) -> int:
 
             walk_values(data)
 
+    _check_committed_agents_block(root, errors)
     _check_dogfood_sync(root, seen_skills, errors)
 
     if errors:
