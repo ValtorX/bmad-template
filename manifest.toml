@@ -1,0 +1,29 @@
+# Shared BMad template pinned toolchain and payload manifest.
+# Maintainers bump versions here (and update bootstrap/bmad-setup.cmd when changing uv/git pins).
+
+[repo]
+name = "bmad-template"
+default_url = "https://github.com/ValtorX/bmad-template.git"
+schema_version = 1
+
+[toolchain]
+uv_version = "0.12.7"
+uv_sha256 = "bf1518af459a3915511a11fdc6e2f43ef9a2afa138b9d498eeb9642fe9d85218"
+python_version = "3.12"
+portable_git_version = "2.52.0.windows.1"
+portable_git_file_version = "2.52.0"
+portable_git_sha256 = "1dc4046dcfb138f62aa04a46b5529adc8abed5033b2af29bb60b66872a836cf8"
+
+[defaults]
+# Default install mode for projects: "committed" (tracked in git) or "local" (excluded via .git/info/exclude).
+default_mode = "committed"
+output_folder = "{project-root}/_bmad-output"
+
+[upstream]
+# Upstream BMad v7 module sources refreshed by `installer/maintain.py update-upstream`.
+sources = [
+  "bmad-code-org/BMAD-METHOD/skills/core-tools",
+  "bmad-code-org/BMAD-METHOD/skills/method",
+  "bmad-code-org/BMAD-METHOD/skills/toolsmith",
+  "bmad-code-org/BMAD-METHOD/skills/creative",
+]

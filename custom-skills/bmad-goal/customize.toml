@@ -1,0 +1,14 @@
+# Overrides for bmad-goal. Edit with the bmad-customize skill.
+[workflow]
+# Branches where bmad-goal refuses to run or commit.
+protected_branches = ["main", "master"]
+# Review mode passed to bmad-build ("none", "quick", "thorough", or "auto").
+build_review = "quick"
+# Extra steps run after target resolution succeeds and before dirty-tree/queue checks.
+activation_steps_prepend = []
+# Extra steps run right before the per-item loop, after all preparation stop gates pass.
+activation_steps_append = []
+# Team rules or policy files ("file:<path>" or literal facts) applied to every run.
+persistent_facts = []
+# Optional follow-up instruction run after all queued items finish cleanly.
+on_complete = ""

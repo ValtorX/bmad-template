@@ -1,0 +1,5 @@
+# Team policy: subagent model and effort follow policies/subagent-models.md.
+[agent]
+persistent_facts = [
+  "file:_bmad/custom/policies/subagent-models.md",
+]

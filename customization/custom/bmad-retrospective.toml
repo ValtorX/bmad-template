@@ -1,0 +1,7 @@
+# Team policy: subagent model and effort follow policies/subagent-models.md.
+# Team policy: never defer to deferred-work.md; finish the work in the story (see the policy file).
+[workflow]
+persistent_facts = [
+  "file:_bmad/custom/policies/subagent-models.md",
+  "file:_bmad/custom/policies/no-deferred-work.md",
+]

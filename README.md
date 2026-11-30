@@ -1,0 +1,105 @@
+# Shared BMad Template
+
+Shared / inherited BMad v7 distribution, custom skills, shared policies, and zero-admin Windows bootstrapper.
+
+## Quick Start (for developers)
+
+All you need is [`bootstrap/bmad-setup.cmd`](bootstrap/bmad-setup.cmd) — no Node.js, no Python, no Git pre-install, and **no admin rights** required.
+
+1. Open a terminal in your project folder (or pass the project folder as an argument) and run:
+
+   ```cmd
+   bmad-setup.cmd
+   ```
+
+   Or pass a specific folder:
+
+   ```cmd
+   bmad-setup.cmd C:\Source\MyProject
+   ```
+
+2. On first run, `bmad-setup.cmd` will automatically:
+   - Install pinned `uv` to `%USERPROFILE%\.local\bin` (added to your user `PATH`).
+   - Install PortableGit to `%LOCALAPPDATA%\BmadTemplate\git` (added to your user `PATH`) if `git` is not already installed.
+   - Clone this shared template repository into `%LOCALAPPDATA%\BmadTemplate\repo`.
+   - Provision Python 3.12 via `uv`, install all pinned BMad v7 + shared custom skills into `.agents/skills/`, run BMad's `setup.py`, apply inherited policies/customizations, and install a `bmad-sync` command on your `PATH`.
+
+3. Choose the git tracking mode for that project (remembered on future updates):
+   - **`committed` (default)** — for projects you own. `.agents/skills/`, `_bmad/`, `_bmad-output/`, and the managed rules block in `AGENTS.md` are ready to commit. `.claude` is locally ignored in `.git/info/exclude`.
+   - **`local`** — for projects you don't own and cannot touch in git. Everything installed (`.agents/`, `_bmad/`, `_bmad-output/`, `.claude`, and local rules) is excluded via `.git/info/exclude` so `git status` stays completely clean. If the repo already tracks `AGENTS.md`, `local` mode leaves `AGENTS.md` untouched and places the shared rules in an excluded `.github/instructions/bmad-template.instructions.md` for GitHub Copilot.
+
+### Updating projects later
+
+After the first run, `bmad-sync` is on your `PATH` (in a new terminal):
+
+```cmd
+bmad-sync                        :: update the current project
+bmad-sync C:\Source\MyProject    :: update a specific project
+bmad-sync update-all             :: update every project you've installed into
+bmad-sync doctor                 :: verify uv, git, Python, cache, and project BMad status
+bmad-sync uninstall              :: remove template-managed files (keeps _bmad-output/)
+```
+
+You can also pass `--mode committed` or `--mode local` explicitly, `--non-interactive` for scripts, or `--offline` to skip `git pull` on the cache.
+
+## Project-specific customizations
+
+- **Skill overrides:** Never edit `_bmad/custom/<skill>.toml` directly for inherited skills (re-running `bmad-sync` regenerates them). Instead, place project-specific overrides in `_bmad/custom/project/<skill>.toml` and re-run `bmad-sync` — it merges inherited defaults + project overrides using BMad v7's structural merge rules.
+- **Personal overrides:** `_bmad/custom/*.user.toml` and `_bmad/custom/config.toml` (`active_initiative`) are never touched by the installer.
+- **`AGENTS.md`:** Only content between `<!-- bmad-template:start -->` and `<!-- bmad-template:end -->` is managed. Project rules outside those markers (and inside `<!-- bmad:context -->`) are preserved.
+- **Optional Claude Code junction:** No `.claude` folder is created, and `.claude` is locally ignored in `.git/info/exclude`. Claude Code users can optionally run `mklink /J .claude .agents` in their project without dirtying git.
+
+## Included custom skills
+
+- **`bmad-goal`** — drives planned BMad work items (epics, stories, ranges, standalone specs/bugs) to verified local commits.
+- **`azure-devops-sync`** — discovers and syncs BMad work items with Human Touch Hours estimates to Azure DevOps, auto-detecting `--org-url` and `--project` from `git remote get-url origin`.
+
+## Repository layout
+
+```text
+bmad-template/
+├── bootstrap/
+│   └── bmad-setup.cmd          # Single-file Windows bootstrapper
+├── installer/
+│   ├── install.py              # Zero-dependency Python 3.12 installer/updater/doctor
+│   ├── maintain.py             # Maintainer check & upstream refresh CLI
+│   └── tests/                  # Automated unit & integration tests
+├── upstream/
+│   ├── skills/                 # Pinned upstream BMad v7 skills snapshot (canonical source)
+│   └── skills-lock.json        # Upstream skill lockfile
+├── custom-skills/
+│   ├── bmad-goal/              # Shared custom skill (canonical source)
+│   └── azure-devops-sync/      # Shared custom skill (bundled scripts/sync_stories_to_ado.py)
+├── customization/
+│   ├── custom/                 # Inherited <skill>.toml overrides (canonical source)
+│   ├── policies/               # Shared policy markdown files referenced via file:
+│   └── agents-rules.md         # Managed block injected into AGENTS.md / local instructions
+├── AGENTS.md                   # Repo maintainer instructions
+└── manifest.toml               # Pinned tool versions, defaults, and upstream module sources
+```
+
+## Maintainer guide
+
+This repository dogfoods its own BMad setup in **`local` mode** (so `.agents/`, `_bmad/`, and `_bmad-output/` stay excluded from the public template repo). Always edit the canonical sources (`upstream/skills/`, `custom-skills/`, `customization/`), then re-sync your local dogfooded runtime and run the verification suite before committing:
+
+```powershell
+# Re-sync local dogfooded .agents/, _bmad/, and local instructions after payload changes
+uv run --no-project --python 3.12 installer\install.py --template-root . --mode local --non-interactive --no-shim .
+
+# Validate manifest, bootstrap pins, TOML files, skills, and policy refs
+uv run --no-project --python 3.12 installer/maintain.py check
+
+# Run installer & custom skill test suites
+uv run --no-project --python 3.12 -m unittest discover -s installer/tests -v
+uv run --no-project --python 3.12 --with pyyaml -m unittest discover -s custom-skills/bmad-goal/scripts/tests -v
+
+# Refresh pinned upstream BMad skills (requires Node/npx on maintainer machine only)
+uv run --no-project --python 3.12 installer/maintain.py update-upstream
+```
+
+## Forking & hosting elsewhere
+
+To fork or mirror this template for another organization or Git host (GitHub, Azure DevOps, GitLab, etc.), only the upstream URL needs to change:
+- Update `default_url` in `manifest.toml` and `BMAD_REPO_URL` in `bootstrap/bmad-setup.cmd`.
+- Override at runtime without editing files using `set BMAD_REPO_URL=<git-url>`.
+- If hosting on Azure DevOps for a broad organization, place the template in a dedicated shared project where readers have Basic licenses and Read permission (avoid Deny rules on `Project Collection Valid Users`).

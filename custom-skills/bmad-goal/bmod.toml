@@ -1,0 +1,17 @@
+# Both tables in one file: this folder is the goal module and its one skill.
+
+[bmod]
+code = "goal"
+version = "0.1.0"
+update_source = "file:.agents/skills"
+required_skills = [
+  { skill = "bmad", version = "7.0.0", source = "github:bmad-code-org/BMAD-METHOD/skills/core-tools" },
+  { skill = "bmad-build", version = "7.0.0", source = "github:bmad-code-org/BMAD-METHOD/skills/method" },
+  { skill = "bmad-code-review", version = "7.0.0", source = "github:bmad-code-org/BMAD-METHOD/skills/method" },
+  { skill = "bmad-agent-po", version = "7.0.0", source = "github:bmad-code-org/BMAD-METHOD/skills/method" },
+]
+pre_install_message = ""
+post_install_message = ""
+
+# Empty on purpose: the record is in this file, so the module's one skill is this folder.
+[skill]
