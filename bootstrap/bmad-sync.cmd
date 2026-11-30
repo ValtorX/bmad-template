@@ -432,13 +432,20 @@ set "FOP_OUT=%~3"
 set "%FOP_OUT%="
 set "FOP_CWD=%CD%"
 if not "%FOP_CWD:~-1%"=="\" set "FOP_CWD=%FOP_CWD%\"
-for /f "delims=" %%I in ('where "$PATH:%FOP_EXE%" 2^>nul') do call :find_on_path_check "%%I" "%%~dpI"
+for %%D in ("%CD%") do set "FOP_CWD_S=%%~sfD"
+if not "%FOP_CWD_S:~-1%"=="\" set "FOP_CWD_S=%FOP_CWD_S%\"
+set "FOP_MANAGED_S=%FOP_MANAGED%"
+if exist "%FOP_MANAGED%" for %%D in ("%FOP_MANAGED%") do set "FOP_MANAGED_S=%%~sfD"
+if not "%FOP_MANAGED_S:~-1%"=="\" set "FOP_MANAGED_S=%FOP_MANAGED_S%\"
+for /f "delims=" %%I in ('where "$PATH:%FOP_EXE%" 2^>nul') do call :find_on_path_check "%%I" "%%~dpI" "%%~sdpI"
 goto :eof
 
 :find_on_path_check
 if defined %FOP_OUT% goto :eof
 if /I "%~2"=="%FOP_MANAGED%" goto :find_on_path_accept
+if /I "%~3"=="%FOP_MANAGED_S%" goto :find_on_path_accept
 if /I "%~2"=="%FOP_CWD%" goto :eof
+if /I "%~3"=="%FOP_CWD_S%" goto :eof
 :find_on_path_accept
 set "%FOP_OUT%=%~1"
 goto :eof

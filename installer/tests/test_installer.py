@@ -2738,14 +2738,20 @@ class InstallerTests(unittest.TestCase):
             minimal_path = (
                 f"{sysroot}\\System32;{sysroot};{sysroot}\\System32\\WindowsPowerShell\\v1.0"
             )
+            fake_home = tmp_path / "fake-home"
+            fake_localappdata = tmp_path / "fake-localappdata"
+            fake_appdata = tmp_path / "fake-appdata"
+            for d_env in (fake_home, fake_localappdata, fake_appdata):
+                d_env.mkdir(parents=True, exist_ok=True)
             env_sha = {
                 "SystemRoot": sysroot,
                 "COMSPEC": os.environ.get("COMSPEC", f"{sysroot}\\System32\\cmd.exe"),
                 "PATH": minimal_path,
                 "TEMP": str(tmp_path),
                 "TMP": str(tmp_path),
-                "USERPROFILE": str(tmp_path / "fake-home"),
-                "LOCALAPPDATA": str(tmp_path / "fake-localappdata"),
+                "USERPROFILE": str(fake_home),
+                "LOCALAPPDATA": str(fake_localappdata),
+                "APPDATA": str(fake_appdata),
                 "BMAD_CACHE_ROOT": str(cache_sha),
                 "BMAD_BIN_DIR": str(bin_sha),
                 "BMAD_SKIP_USER_PATH": "1",
