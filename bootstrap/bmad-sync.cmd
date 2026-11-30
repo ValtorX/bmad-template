@@ -479,7 +479,8 @@ rem ----------------------------------------------------------------------------
 set "VERIFY_FILE=%~1"
 set "VERIFY_EXPECTED=%~2"
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ^
-  "$actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $env:VERIFY_FILE).Hash;" ^
+  "$s = [System.IO.File]::OpenRead($env:VERIFY_FILE);" ^
+  "try { $h = [System.Security.Cryptography.SHA256]::Create(); try { $actual = [System.BitConverter]::ToString($h.ComputeHash($s)).Replace('-','') } finally { $h.Dispose() } } finally { $s.Dispose() };" ^
   "if (-not $actual.Equals($env:VERIFY_EXPECTED, [System.StringComparison]::OrdinalIgnoreCase)) {" ^
   "  Write-Error \"SHA-256 mismatch for $($env:VERIFY_FILE): expected $($env:VERIFY_EXPECTED), got $actual\";" ^
   "  exit 1" ^
