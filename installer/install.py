@@ -40,6 +40,7 @@ EXCLUDE_END_MARKER = "# <<< bmad-template"
 
 KEYED_MERGE_FIELDS = ("code", "id")
 SUBCOMMANDS = frozenset({"install", "update-all", "doctor", "uninstall"})
+LOCAL_RULES_TARGETS = ("agents", "copilot", "none")
 
 
 # --------------------------------------------------------------------------------------
@@ -193,7 +194,8 @@ def is_git_repo(target: Path) -> bool:
 
 
 def is_git_tracked(target: Path, rel_path: str) -> bool:
-    result = run_git(target, "ls-files", "--error-unmatch", rel_path)
+    pathspec = f":(icase){rel_path}" if sys.platform == "win32" else rel_path
+    result = run_git(target, "ls-files", "--error-unmatch", pathspec)
     return bool(result and result.returncode == 0)
 
 
@@ -360,12 +362,43 @@ def upsert_marked_block(existing: str, start_marker: str, end_marker: str, body:
     return f"{stripped}\n\n{block}\n"
 
 
+def _read_text_with_meta(path: Path) -> tuple[str, bool, str]:
+    """Read a UTF-8 file returning (lf_normalized_text, has_bom, newline_style)."""
+    raw = path.read_bytes()
+    has_bom = raw.startswith(b"\xef\xbb\xbf")
+    if has_bom:
+        raw = raw[3:]
+    newline = "\r\n" if b"\r\n" in raw else "\n"
+    return raw.decode("utf-8").replace("\r\n", "\n"), has_bom, newline
+
+
+def _write_text_with_meta(path: Path, text: str, *, has_bom: bool = False, newline: str = "\n") -> None:
+    normalized = text.replace("\r\n", "\n")
+    if newline == "\r\n":
+        normalized = normalized.replace("\n", "\r\n")
+    payload = (b"\xef\xbb\xbf" if has_bom else b"") + normalized.encode("utf-8")
+    path.write_bytes(payload)
+
+
 def remove_marked_block(existing: str, start_marker: str, end_marker: str) -> str:
+    normalized = existing.replace("\r\n", "\n")
     pattern = _marked_block_pattern(start_marker, end_marker)
-    updated = pattern.sub("", existing)
-    updated = updated.replace("\r\n", "\n")
-    updated = re.sub(r"\n{3,}", "\n\n", updated).strip()
-    return (updated + "\n") if updated else ""
+    while True:
+        match = pattern.search(normalized)
+        if not match:
+            return normalized
+        before = normalized[: match.start()]
+        after = normalized[match.end() :]
+        if before.strip() and after.strip():
+            normalized = before.rstrip("\n") + "\n\n" + after.lstrip("\n")
+        elif before.strip():
+            normalized = before.rstrip("\n") + "\n"
+        elif after.strip():
+            normalized = after.lstrip("\n")
+            if not normalized.endswith("\n"):
+                normalized += "\n"
+        else:
+            normalized = ""
 
 
 def update_git_exclude(target: Path, entries: list[str]) -> bool:
@@ -559,7 +592,7 @@ def prompt_install_mode(target: Path, default_mode: str) -> str:
     print(f"\nInstalling shared BMad template into: {target}")
     print("Choose git tracking mode for this project:")
     print("  [1] committed  - Track .agents/, _bmad/, _bmad-output/, and AGENTS.md in git (recommended for owned repos)")
-    print("  [2] local      - Hide ALL installed BMad files in .git/info/exclude (zero git diff; for repos you don't own)")
+    print("  [2] local      - Exclude installed BMad directories in .git/info/exclude (for repos you don't own; prompts where to place shared rules if AGENTS.md is tracked)")
     default_choice = "2" if default_mode == "local" else "1"
     while True:
         try:
@@ -573,6 +606,74 @@ def prompt_install_mode(target: Path, default_mode: str) -> str:
         if raw in ("2", "l", "local"):
             return "local"
         print("Please enter 1 (committed) or 2 (local).")
+
+
+def infer_prev_local_rules_target(state: dict[str, Any]) -> str | None:
+    """Resolve prior local-mode rules target from state, inferring legacy pre-change installs."""
+    saved_target = state.get("local_rules_target")
+    if isinstance(saved_target, str) and saved_target in LOCAL_RULES_TARGETS:
+        return saved_target
+    saved_file = state.get("local_rules_file")
+    if isinstance(saved_file, str):
+        if saved_file == LOCAL_INSTRUCTIONS_REL_PATH.as_posix():
+            return "copilot"
+        if saved_file == "AGENTS.md":
+            return "agents"
+    return None
+
+
+def _stdin_is_interactive() -> bool:
+    stream = sys.stdin
+    if stream is None or getattr(stream, "closed", False):
+        return False
+    try:
+        return bool(stream.isatty())
+    except (OSError, ValueError):
+        return False
+
+
+def prompt_local_rules_target(target: Path, *, prev_managed_agents: bool = False) -> str:
+    """Two-step interactive prompt when local mode encounters a git-tracked AGENTS.md."""
+
+    def _prompt_yes_no(prompt: str, *, default: bool) -> bool:
+        while True:
+            try:
+                raw = input(prompt).strip().lower()
+            except EOFError:
+                return default
+            if not raw:
+                return default
+            if raw in ("y", "yes"):
+                return True
+            if raw in ("n", "no"):
+                return False
+            print("Please enter y (yes) or n (no).")
+
+    print(f"\nTracked AGENTS.md detected in local mode for: {target}")
+    print(
+        "Injecting the managed shared-rules block into AGENTS.md works across AI coding agents, "
+        "but will mark AGENTS.md as modified in `git status` (it cannot be ignored via .git/info/exclude)."
+    )
+    if _prompt_yes_no("Inject shared rules block into tracked AGENTS.md? [Y/n]: ", default=True):
+        return "agents"
+
+    if prev_managed_agents:
+        print(
+            f"Alternatively, shared rules can be written to an excluded GitHub Copilot instructions file "
+            f"({LOCAL_INSTRUCTIONS_REL_PATH.as_posix()}); this will remove the previously managed block from AGENTS.md."
+        )
+    else:
+        print(
+            f"Alternatively, shared rules can be written to an excluded GitHub Copilot instructions file "
+            f"({LOCAL_INSTRUCTIONS_REL_PATH.as_posix()}) to keep AGENTS.md untouched and `git status` clean."
+        )
+    if _prompt_yes_no(
+        f"Write excluded GitHub Copilot instructions file ({LOCAL_INSTRUCTIONS_REL_PATH.as_posix()}) instead? [y/N]: ",
+        default=False,
+    ):
+        return "copilot"
+
+    return "none"
 
 
 def collect_template_skills(template_root: Path) -> dict[str, Path]:
@@ -671,34 +772,84 @@ def cleanup_legacy_skills_lock(
     return "pruned", to_strip
 
 
+def _cleanup_local_instructions(target: Path) -> bool:
+    """Delete the managed local Copilot instructions file and prune empty parent dirs."""
+    local_instr_path = target / LOCAL_INSTRUCTIONS_REL_PATH
+    if not (local_instr_path.is_file() or local_instr_path.is_symlink()):
+        return False
+    local_instr_path.unlink()
+    _prune_empty_dir(local_instr_path.parent)
+    _prune_empty_dir(local_instr_path.parent.parent)
+    return True
+
+
+def _cleanup_agents_managed_block(target: Path) -> bool:
+    """Remove only the managed bmad-template block from AGENTS.md; unlink only if empty, untracked, and not a symlink."""
+    agents_path = target / "AGENTS.md"
+    if not agents_path.is_file():
+        return False
+    existing, has_bom, newline = _read_text_with_meta(agents_path)
+    if not has_marked_block(existing, AGENTS_START_MARKER, AGENTS_END_MARKER):
+        return False
+    cleaned = remove_marked_block(existing, AGENTS_START_MARKER, AGENTS_END_MARKER)
+    if cleaned:
+        _write_text_with_meta(agents_path, cleaned, has_bom=has_bom, newline=newline)
+    elif not agents_path.is_symlink() and not (is_git_repo(target) and is_git_tracked(target, "AGENTS.md")):
+        agents_path.unlink()
+    else:
+        _write_text_with_meta(agents_path, "", has_bom=has_bom, newline=newline)
+    return True
+
+
 def apply_shared_rules(
     target: Path,
     rules_text: str,
     mode: str,
-    prev_local_rules_file: str | None,
-) -> tuple[str, bool]:
-    """Apply shared rules to AGENTS.md or local Copilot instructions.
+    *,
+    local_rules_target: str | None = None,
+    prev_mode: str | None = None,
+    prev_local_rules_target: str | None = None,
+    prev_local_rules_file: str | None = None,
+) -> tuple[str | None, bool]:
+    """Apply shared rules to AGENTS.md, local Copilot instructions, or skip (none).
 
-    Returns (relative_path_written, should_exclude_in_git_info).
+    Returns (relative_path_written_or_None, should_exclude_in_git_info).
     """
+    if mode not in ("committed", "local"):
+        raise ValueError(f"Unsupported mode: {mode!r}")
+
     agents_path = target / "AGENTS.md"
     local_instr_path = target / LOCAL_INSTRUCTIONS_REL_PATH
+    had_local_instructions = (
+        prev_local_rules_target == "copilot"
+        or prev_local_rules_file == LOCAL_INSTRUCTIONS_REL_PATH.as_posix()
+    )
+    prev_managed_agents = (
+        prev_mode == "committed"
+        or prev_local_rules_target == "agents"
+        or prev_local_rules_file == "AGENTS.md"
+    )
 
     if mode == "committed":
         # Clean up any leftover local-only instructions file if switching from local -> committed
-        if prev_local_rules_file == LOCAL_INSTRUCTIONS_REL_PATH.as_posix() and local_instr_path.is_file():
-            local_instr_path.unlink()
-            _prune_empty_dir(local_instr_path.parent)
-            _prune_empty_dir(local_instr_path.parent.parent)
-        existing = agents_path.read_text(encoding="utf-8") if agents_path.is_file() else ""
+        if had_local_instructions:
+            _cleanup_local_instructions(target)
+        if agents_path.is_file():
+            existing, has_bom, newline = _read_text_with_meta(agents_path)
+        else:
+            existing, has_bom, newline = "", False, "\n"
         updated = upsert_marked_block(existing, AGENTS_START_MARKER, AGENTS_END_MARKER, rules_text)
-        agents_path.write_text(updated, encoding="utf-8")
+        _write_text_with_meta(agents_path, updated, has_bom=has_bom, newline=newline)
         return "AGENTS.md", False
 
     # mode == "local"
-    tracked_agents = is_git_repo(target) and is_git_tracked(target, "AGENTS.md")
-    if tracked_agents:
-        # Never dirty a tracked AGENTS.md in local mode: use an excluded Copilot instructions file instead.
+    effective_target = local_rules_target if local_rules_target is not None else "agents"
+    if effective_target not in LOCAL_RULES_TARGETS:
+        raise ValueError(f"Unsupported local_rules_target: {effective_target!r}")
+
+    if effective_target == "copilot":
+        if prev_managed_agents:
+            _cleanup_agents_managed_block(target)
         local_instr_path.parent.mkdir(parents=True, exist_ok=True)
         frontmatter = '---\napplyTo: "**"\n---\n\n'
         body = (
@@ -710,15 +861,24 @@ def apply_shared_rules(
         local_instr_path.write_text(body, encoding="utf-8")
         return LOCAL_INSTRUCTIONS_REL_PATH.as_posix(), True
 
-    # AGENTS.md is absent or untracked -> safe to write & exclude in .git/info/exclude
-    if local_instr_path.is_file() and prev_local_rules_file == LOCAL_INSTRUCTIONS_REL_PATH.as_posix():
-        local_instr_path.unlink()
-        _prune_empty_dir(local_instr_path.parent)
-        _prune_empty_dir(local_instr_path.parent.parent)
-    existing = agents_path.read_text(encoding="utf-8") if agents_path.is_file() else ""
+    if effective_target == "none":
+        if had_local_instructions:
+            _cleanup_local_instructions(target)
+        if prev_managed_agents:
+            _cleanup_agents_managed_block(target)
+        return None, False
+
+    # effective_target == "agents"
+    if had_local_instructions:
+        _cleanup_local_instructions(target)
+    if agents_path.is_file():
+        existing, has_bom, newline = _read_text_with_meta(agents_path)
+    else:
+        existing, has_bom, newline = "", False, "\n"
     updated = upsert_marked_block(existing, AGENTS_START_MARKER, AGENTS_END_MARKER, rules_text)
-    agents_path.write_text(updated, encoding="utf-8")
-    return "AGENTS.md", True
+    _write_text_with_meta(agents_path, updated, has_bom=has_bom, newline=newline)
+    tracked_agents = is_git_repo(target) and is_git_tracked(target, "AGENTS.md")
+    return "AGENTS.md", not tracked_agents
 
 
 def cmd_install(
@@ -726,6 +886,7 @@ def cmd_install(
     target: Path,
     *,
     mode_arg: str | None,
+    local_rules_arg: str | None = None,
     project_name_arg: str | None,
     non_interactive: bool,
     no_shim: bool,
@@ -750,15 +911,36 @@ def cmd_install(
     prev_policies = set(prev_state.get("managed_policies", []))
     prev_tomls = set(prev_state.get("managed_custom_tomls", []))
     prev_local_rules = prev_state.get("local_rules_file")
+    prev_local_rules_target = infer_prev_local_rules_target(prev_state)
 
     if mode_arg:
         mode = mode_arg
     elif prev_mode in ("committed", "local"):
         mode = prev_mode
-    elif not non_interactive and sys.stdin.isatty():
+    elif not non_interactive and _stdin_is_interactive():
         mode = prompt_install_mode(target, default_mode)
     else:
         mode = default_mode
+
+    git_repo = is_git_repo(target)
+    tracked_agents = git_repo and is_git_tracked(target, "AGENTS.md")
+    local_rules_target: str | None = None
+    if mode == "committed":
+        if local_rules_arg is not None:
+            print(
+                f"[bmad-template] Warning: --local-rules {local_rules_arg} is ignored in committed mode "
+                "(shared rules are always written to AGENTS.md).",
+                file=sys.stderr,
+            )
+    else:
+        if local_rules_arg is not None:
+            local_rules_target = local_rules_arg
+        elif prev_local_rules_target is not None:
+            local_rules_target = prev_local_rules_target
+        elif tracked_agents and not non_interactive and _stdin_is_interactive():
+            local_rules_target = prompt_local_rules_target(target, prev_managed_agents=(prev_mode == "committed"))
+        else:
+            local_rules_target = "agents"
 
     action_word = "Updating" if prev_state else "Installing"
     print(f"[bmad-template] {action_word} BMad in '{target}' (mode: {mode})...")
@@ -894,13 +1076,16 @@ def cmd_install(
     # 5. Ensure configured output folder exists
     effective_output_dir.mkdir(parents=True, exist_ok=True)
 
-    # 6. Apply shared rules (AGENTS.md or local Copilot instructions)
+    # 6. Apply shared rules (AGENTS.md, local Copilot instructions, or skipped)
     rules_src = template_root / "customization" / "agents-rules.md"
     rules_text = rules_src.read_text(encoding="utf-8") if rules_src.is_file() else ""
     rules_rel_path, exclude_rules_file = apply_shared_rules(
         target,
         rules_text,
         mode=mode,
+        local_rules_target=local_rules_target,
+        prev_mode=prev_mode,
+        prev_local_rules_target=prev_local_rules_target,
         prev_local_rules_file=prev_local_rules if isinstance(prev_local_rules, str) else None,
     )
 
@@ -912,7 +1097,7 @@ def cmd_install(
         mode=mode,
     )
 
-    # 7. Update .git/info/exclude (always ignores .claude; in local mode hides everything installed)
+    # 7. Update .git/info/exclude (always ignores .claude; in local mode hides installed paths)
     exclude_entries = [".claude"]
     if mode == "local":
         out_exclude = "_bmad-output/"
@@ -929,10 +1114,9 @@ def cmd_install(
                 out_exclude,
             ]
         )
-        if exclude_rules_file:
+        if exclude_rules_file and rules_rel_path:
             exclude_entries.append(rules_rel_path)
 
-    git_repo = is_git_repo(target)
     if git_repo:
         update_git_exclude(target, exclude_entries)
 
@@ -944,6 +1128,7 @@ def cmd_install(
         "managed_skills": sorted(template_skills.keys()),
         "managed_policies": sorted(managed_policies),
         "managed_custom_tomls": sorted(managed_tomls),
+        "local_rules_target": local_rules_target if mode == "local" else None,
         "local_rules_file": rules_rel_path if mode == "local" else None,
         "auto_user_config_sha256": auto_user_config_sha256,
     }
@@ -954,8 +1139,12 @@ def cmd_install(
     shim_path = None if no_shim else install_path_shim(template_root)
 
     # Summary
+    rules_label = rules_rel_path if rules_rel_path is not None else "none (skipped)"
     print(f"[bmad-template] Done! Installed {len(template_skills)} skills, {len(managed_policies)} policies, {len(managed_tomls)} skill overrides.")
-    print(f"[bmad-template] Mode: {mode} | Rules: {rules_rel_path}")
+    if mode == "local":
+        print(f"[bmad-template] Mode: {mode} | Local rules: {local_rules_target} ({rules_label})")
+    else:
+        print(f"[bmad-template] Mode: {mode} | Rules: {rules_label}")
     if migrated_overrides:
         print(
             "[bmad-template] Preserved existing project customizations under _bmad/custom/project/: "
@@ -975,7 +1164,13 @@ def cmd_install(
         )
     if git_repo:
         if mode == "local":
-            print("[bmad-template] All installed BMad paths (plus .claude) were added to .git/info/exclude.")
+            if local_rules_target == "agents" and tracked_agents:
+                print(
+                    "[bmad-template] Installed BMad paths (plus .claude) were added to .git/info/exclude; "
+                    "tracked AGENTS.md was updated in place (not excluded)."
+                )
+            else:
+                print("[bmad-template] All installed BMad paths (plus .claude) were added to .git/info/exclude.")
         else:
             print("[bmad-template] Added .claude to .git/info/exclude; BMad files are ready to commit.")
     else:
@@ -1009,6 +1204,7 @@ def cmd_update_all(
                 template_root,
                 proj_path,
                 mode_arg=saved_mode if saved_mode in ("committed", "local") else None,
+                local_rules_arg=None,
                 project_name_arg=None,
                 non_interactive=True,
                 no_shim=no_shim,
@@ -1084,24 +1280,17 @@ def cmd_uninstall(
             if child.is_dir() and not child.is_symlink() and (child / "scripts").is_dir():
                 _remove_path(child)
 
-    # Remove managed rules block / local instructions file
-    local_instr = target / LOCAL_INSTRUCTIONS_REL_PATH
-    if state.get("local_rules_file") == LOCAL_INSTRUCTIONS_REL_PATH.as_posix() and local_instr.is_file():
-        local_instr.unlink()
-        _prune_empty_dir(local_instr.parent)
-        _prune_empty_dir(local_instr.parent.parent)
+    # Remove managed rules block / local instructions file (scoped to what this install actually managed)
+    prev_mode = state.get("mode") if isinstance(state.get("mode"), str) else None
+    prev_local_rules_target = infer_prev_local_rules_target(state)
+    if (
+        prev_local_rules_target == "copilot"
+        or state.get("local_rules_file") == LOCAL_INSTRUCTIONS_REL_PATH.as_posix()
+    ):
+        _cleanup_local_instructions(target)
 
-    agents_path = target / "AGENTS.md"
-    if agents_path.is_file():
-        existing = agents_path.read_text(encoding="utf-8")
-        if has_marked_block(existing, AGENTS_START_MARKER, AGENTS_END_MARKER):
-            cleaned = remove_marked_block(existing, AGENTS_START_MARKER, AGENTS_END_MARKER)
-            if cleaned:
-                agents_path.write_text(cleaned, encoding="utf-8")
-            elif not is_git_tracked(target, "AGENTS.md"):
-                agents_path.unlink()
-            else:
-                agents_path.write_text("", encoding="utf-8")
+    if prev_mode == "committed" or prev_local_rules_target == "agents":
+        _cleanup_agents_managed_block(target)
 
     # Clean .git/info/exclude managed block
     if is_git_repo(target):
@@ -1191,8 +1380,13 @@ def cmd_doctor(template_root: Path, target: Path | None, registry_path: Path) ->
         if not state:
             print("Install state : NOT installed via Shared BMad Template")
         else:
+            rules_info = ""
+            if state.get("mode") == "local":
+                local_target = infer_prev_local_rules_target(state)
+                if local_target:
+                    rules_info = f", local_rules={local_target}"
             print(
-                f"Install state : mode={state.get('mode')}, "
+                f"Install state : mode={state.get('mode')}{rules_info}, "
                 f"skills={len(state.get('managed_skills', []))}, "
                 f"overrides={len(state.get('managed_custom_tomls', []))}, "
                 f"template_commit={state.get('template_commit')}"
@@ -1258,6 +1452,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--caller-cwd", type=Path, default=Path.cwd())
     parser.add_argument("--registry", type=Path, default=None)
     parser.add_argument("--mode", choices=("committed", "local"), default=None)
+    parser.add_argument(
+        "--local-rules",
+        choices=LOCAL_RULES_TARGETS,
+        default=None,
+        help="Shared rules target in local mode: agents (AGENTS.md), copilot (.github/instructions/bmad-template.instructions.md), or none (skip).",
+    )
     parser.add_argument("--project-name", default=None)
     parser.add_argument("--non-interactive", action="store_true")
     parser.add_argument("--no-shim", action="store_true")
@@ -1288,6 +1488,12 @@ def main(argv: list[str] | None = None) -> int:
         p = Path(raw)
         return p.resolve() if p.is_absolute() else (caller_cwd / p).resolve()
 
+    if command != "install" and args.local_rules is not None:
+        print(
+            f"[bmad-template] Warning: --local-rules {args.local_rules} is ignored for '{command}'.",
+            file=sys.stderr,
+        )
+
     if command == "update-all":
         return cmd_update_all(template_root, no_shim=args.no_shim, registry_path=registry_path)
 
@@ -1309,6 +1515,7 @@ def main(argv: list[str] | None = None) -> int:
         template_root,
         target,
         mode_arg=args.mode,
+        local_rules_arg=args.local_rules,
         project_name_arg=args.project_name,
         non_interactive=args.non_interactive,
         no_shim=args.no_shim,

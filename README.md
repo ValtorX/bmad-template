@@ -26,6 +26,7 @@ All you need is `bmad-setup.cmd` — no Node.js, no Python, no Git pre-install, 
    bmad-setup.cmd
    bmad-setup.cmd C:\Source\MyProject
    bmad-setup.cmd C:\Source\MyProject --mode local
+   bmad-setup.cmd C:\Source\MyProject --mode local --local-rules copilot
    ```
 
 2. On first run, `bmad-setup.cmd` will automatically:
@@ -36,7 +37,7 @@ All you need is `bmad-setup.cmd` — no Node.js, no Python, no Git pre-install, 
 
 3. Choose the git tracking mode for that project (remembered on future updates):
    - **`committed` (default)** — for projects you own. `.agents/skills/`, `_bmad/`, `_bmad-output/`, and the managed rules block in `AGENTS.md` are ready to commit. `.claude` is locally ignored in `.git/info/exclude` so Claude Code users can optionally create a `.claude` → `.agents` junction without duplicating skill files in Git.
-   - **`local`** — for projects you don't own and cannot touch in git. Everything installed (`.agents/`, `_bmad/`, `_bmad-output/`, `.claude`, and local rules) is excluded via `.git/info/exclude` so `git status` stays completely clean. If the repo already tracks `AGENTS.md`, `local` mode leaves `AGENTS.md` untouched and places the shared rules in an excluded `.github/instructions/bmad-template.instructions.md` for GitHub Copilot.
+   - **`local`** — for projects you don't own or want to keep out of git. Installed BMad directories (`.agents/`, `_bmad/`, `_bmad-output/`, and `.claude`) are excluded via `.git/info/exclude`. If `AGENTS.md` is absent or untracked, it is written and excluded so `git status` stays clean. If the repo already tracks `AGENTS.md`, interactive installs ask whether to inject the managed shared-rules block into `AGENTS.md` (`[Y/n]`, default — works across AI agents, leaving `AGENTS.md` modified in `git status`), or else write an excluded `.github/instructions/bmad-template.instructions.md` for GitHub Copilot (`[y/N]`), or skip shared rules altogether. Non-interactive/non-TTY fresh installs default to `agents`; pass `--local-rules agents|copilot|none` to choose or switch targets explicitly (remembered on future syncs).
 
 ### Updating projects later
 
@@ -50,7 +51,7 @@ bmad-sync doctor                 :: verify uv, git, Python, cache, and project B
 bmad-sync uninstall              :: remove template-managed files (keeps _bmad-output/)
 ```
 
-You can also pass `--mode committed` or `--mode local` explicitly, `--non-interactive` for scripts, or `--offline` to skip `git pull` on the cache.
+You can also pass `--mode committed` or `--mode local` explicitly, `--local-rules agents|copilot|none` (in `local` mode; defaults to `agents` when non-interactive), `--non-interactive` for scripts, or `--offline` to skip `git pull` on the cache.
 
 ## Project-specific customizations
 
@@ -90,11 +91,11 @@ bmad-template/
 
 ## Maintainer guide
 
-This repository dogfoods its own BMad setup in **`local` mode** (so `.agents/`, `_bmad/`, and `_bmad-output/` stay excluded from the public template repo). Always edit the canonical sources (`upstream/skills/`, `custom-skills/`, `customization/`), then re-sync your local dogfooded runtime and run the verification suite before committing:
+This repository dogfoods its own BMad setup in **`local` mode** with `--local-rules agents` (so `.agents/`, `_bmad/`, and `_bmad-output/` stay excluded from the public template repo while `AGENTS.md` carries the synced managed shared-rules block). Always edit the canonical sources (`upstream/skills/`, `custom-skills/`, `customization/`), then re-sync your local dogfooded runtime and run the verification suite before committing:
 
 ```powershell
-# Re-sync local dogfooded .agents/, _bmad/, and local instructions after payload changes
-uv run --no-project --python 3.12 installer\install.py --template-root . --mode local --non-interactive --no-shim .
+# Re-sync local dogfooded .agents/, _bmad/, and AGENTS.md managed block after payload changes
+uv run --no-project --python 3.12 installer\install.py --template-root . --mode local --local-rules agents --non-interactive --no-shim .
 
 # Validate manifest, bootstrap pins, TOML files, skills, and policy refs
 uv run --no-project --python 3.12 installer/maintain.py check

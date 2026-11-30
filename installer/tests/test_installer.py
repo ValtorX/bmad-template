@@ -12,6 +12,7 @@ import tomllib
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 TEMPLATE_ROOT = Path(__file__).resolve().parents[2]
 INSTALL_SCRIPT = TEMPLATE_ROOT / "installer" / "install.py"
@@ -53,11 +54,13 @@ def run_installer(
     *args: str,
     cwd: Path | None = None,
     template_root: Path | None = None,
+    stdin: int | None = subprocess.DEVNULL,
 ) -> subprocess.CompletedProcess[str]:
     tpl = template_root or TEMPLATE_ROOT
     return subprocess.run(
         [sys.executable, str(INSTALL_SCRIPT), "--template-root", str(tpl), *args],
         cwd=str(cwd) if cwd else None,
+        stdin=stdin,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -71,11 +74,12 @@ def _copy_minimal_template(dst: Path, *, include_extra_skill: bool = True) -> No
     shutil.copy2(TEMPLATE_ROOT / "manifest.toml", dst / "manifest.toml")
     shutil.copytree(TEMPLATE_ROOT / "bootstrap", dst / "bootstrap")
     shutil.copytree(TEMPLATE_ROOT / "customization", dst / "customization")
-    shutil.copytree(
-        TEMPLATE_ROOT / "upstream" / "skills" / "bmad",
-        dst / "upstream" / "skills" / "bmad",
-        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
-    )
+    for core_skill in ("bmad", "bmod-core-tools"):
+        shutil.copytree(
+            TEMPLATE_ROOT / "upstream" / "skills" / core_skill,
+            dst / "upstream" / "skills" / core_skill,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
     if include_extra_skill:
         shutil.copytree(
             TEMPLATE_ROOT / "custom-skills" / "bmad-goal",
@@ -83,7 +87,7 @@ def _copy_minimal_template(dst: Path, *, include_extra_skill: bool = True) -> No
             ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
         )
     # Keep only customization TOMLs matching the skills present in this minimal copy
-    present_skills = {"bmad"} | ({"bmad-goal"} if include_extra_skill else set())
+    present_skills = {"bmad", "bmod-core-tools"} | ({"bmad-goal"} if include_extra_skill else set())
     for f in (dst / "customization" / "custom").glob("*.toml"):
         if f.stem not in present_skills:
             f.unlink()
@@ -340,12 +344,14 @@ class InstallerTests(unittest.TestCase):
             proj = tmp_path / "TrackedAgentsRepo"
             proj.mkdir()
             init_git_repo(proj)
-            original_agents = "# Upstream Team Rules\nDo not modify this file.\n"
+            original_agents = "# Upstream Team Rules\n\n<!-- bmad:context -->\nteam context\n<!-- /bmad:context -->\n"
             (proj / "AGENTS.md").write_text(original_agents, encoding="utf-8")
             run_git(proj, "add", "AGENTS.md")
             run_git(proj, "commit", "-m", "initial")
             registry = tmp_path / "registry.json"
+            local_instr = proj / ".github" / "instructions" / "bmad-template.instructions.md"
 
+            # Non-interactive fresh install with tracked AGENTS.md defaults to "agents"
             res = run_installer(
                 str(proj),
                 "--mode",
@@ -356,30 +362,72 @@ class InstallerTests(unittest.TestCase):
                 str(registry),
             )
             self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+            agents_text = (proj / "AGENTS.md").read_text(encoding="utf-8")
+            self.assertIn("<!-- bmad-template:start -->", agents_text)
+            self.assertIn("<!-- bmad:context -->\nteam context\n<!-- /bmad:context -->", agents_text)
+            self.assertFalse(local_instr.exists())
+            exclude_text = (proj / ".git" / "info" / "exclude").read_text(encoding="utf-8")
+            self.assertNotIn("/AGENTS.md", exclude_text)
+            self.assertNotIn("bmad-template.instructions.md", exclude_text)
+            state = json.loads((proj / "_bmad" / ".bmad-template-state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["mode"], "local")
+            self.assertEqual(state["local_rules_target"], "agents")
+            self.assertEqual(state["local_rules_file"], "AGENTS.md")
 
-            # Tracked AGENTS.md is untouched byte-for-byte
+            # Doctor reports local_rules=agents
+            doc = run_installer("doctor", str(proj), "--registry", str(registry))
+            self.assertEqual(doc.returncode, 0, msg=doc.stdout + doc.stderr)
+            self.assertIn("local_rules=agents", doc.stdout)
+
+            # Switch local agents -> local copilot: strips managed block from AGENTS.md, writes & excludes Copilot file
+            sw_cop = run_installer(
+                str(proj),
+                "--mode",
+                "local",
+                "--local-rules",
+                "copilot",
+                "--non-interactive",
+                "--no-shim",
+                "--registry",
+                str(registry),
+            )
+            self.assertEqual(sw_cop.returncode, 0, msg=sw_cop.stdout + sw_cop.stderr)
             self.assertEqual((proj / "AGENTS.md").read_text(encoding="utf-8"), original_agents)
-            local_instr = proj / ".github" / "instructions" / "bmad-template.instructions.md"
             self.assertTrue(local_instr.is_file())
             self.assertIn('applyTo: "**"', local_instr.read_text(encoding="utf-8"))
             self.assertEqual(run_git(proj, "status", "--porcelain").stdout.strip(), "")
+            state_cop = json.loads((proj / "_bmad" / ".bmad-template-state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state_cop["local_rules_target"], "copilot")
+            self.assertEqual(state_cop["local_rules_file"], ".github/instructions/bmad-template.instructions.md")
 
-            # Uninstall in local mode removes local_instr & runtime, leaves tracked AGENTS.md untouched & git clean
+            # Uninstall in local copilot mode removes local_instr, prunes empty .github dirs, leaves AGENTS.md untouched & git clean
             un = run_installer("uninstall", str(proj), "--registry", str(registry))
             self.assertEqual(un.returncode, 0, msg=un.stdout + un.stderr)
             self.assertFalse(local_instr.exists())
+            self.assertFalse((proj / ".github").exists())
             self.assertEqual((proj / "AGENTS.md").read_text(encoding="utf-8"), original_agents)
             self.assertEqual(run_git(proj, "status", "--porcelain").stdout.strip(), "")
 
-            # Re-install local, then switch mode local -> committed
+            # Re-install local copilot, then switch mode local -> committed
             self.assertEqual(
-                run_installer(str(proj), "--mode", "local", "--non-interactive", "--no-shim", "--registry", str(registry)).returncode,
+                run_installer(
+                    str(proj),
+                    "--mode",
+                    "local",
+                    "--local-rules",
+                    "copilot",
+                    "--non-interactive",
+                    "--no-shim",
+                    "--registry",
+                    str(registry),
+                ).returncode,
                 0,
             )
             self.assertTrue(local_instr.is_file())
             sw = run_installer(str(proj), "--mode", "committed", "--non-interactive", "--no-shim", "--registry", str(registry))
             self.assertEqual(sw.returncode, 0, msg=sw.stdout + sw.stderr)
             self.assertFalse(local_instr.exists())
+            self.assertFalse((proj / ".github").exists())
             self.assertIn("<!-- bmad-template:start -->", (proj / "AGENTS.md").read_text(encoding="utf-8"))
             exclude_text = (proj / ".git" / "info" / "exclude").read_text(encoding="utf-8")
             self.assertIn("/.claude", exclude_text)
@@ -387,7 +435,28 @@ class InstallerTests(unittest.TestCase):
             self.assertNotIn("bmad-template.instructions.md", exclude_text)
             state = json.loads((proj / "_bmad" / ".bmad-template-state.json").read_text(encoding="utf-8"))
             self.assertEqual(state["mode"], "committed")
+            self.assertIsNone(state["local_rules_target"])
             self.assertIsNone(state["local_rules_file"])
+
+            # Switch committed -> local none: strips managed block from tracked AGENTS.md
+            sw_none = run_installer(
+                str(proj),
+                "--mode",
+                "local",
+                "--local-rules",
+                "none",
+                "--non-interactive",
+                "--no-shim",
+                "--registry",
+                str(registry),
+            )
+            self.assertEqual(sw_none.returncode, 0, msg=sw_none.stdout + sw_none.stderr)
+            self.assertEqual((proj / "AGENTS.md").read_text(encoding="utf-8"), original_agents)
+            self.assertFalse(local_instr.exists())
+            self.assertEqual(run_git(proj, "status", "--porcelain").stdout.strip(), "")
+            state_none = json.loads((proj / "_bmad" / ".bmad-template-state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state_none["local_rules_target"], "none")
+            self.assertIsNone(state_none["local_rules_file"])
 
     def test_project_override_migration_merge_bom_malformed_and_uninstall(self) -> None:
         with tempfile.TemporaryDirectory(prefix="bmad-test-merge-") as tmp:
@@ -708,6 +777,93 @@ class InstallerTests(unittest.TestCase):
             self.assertTrue((proj / "_bmad" / "config.toml").is_file())
             self.assertEqual(run_git(proj, "status", "--porcelain").stdout.strip(), "")
 
+            # 1b. bmad-setup.cmd forwards --local-rules copilot and --local-rules none verbatim
+            proj_rules = tmp_path / "CmdRulesTarget"
+            proj_rules.mkdir()
+            init_git_repo(proj_rules)
+            orig_agents = "# Upstream Repo Rules\n"
+            (proj_rules / "AGENTS.md").write_text(orig_agents, encoding="utf-8")
+            run_git(proj_rules, "add", "AGENTS.md")
+            run_git(proj_rules, "commit", "-m", "track agents")
+            proc_cop = subprocess.run(
+                [
+                    "cmd.exe",
+                    "/c",
+                    str(BOOTSTRAP_CMD),
+                    str(proj_rules),
+                    "--mode",
+                    "local",
+                    "--local-rules",
+                    "copilot",
+                    "--non-interactive",
+                    "--no-shim",
+                    "--registry",
+                    str(registry),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(proc_cop.returncode, 0, msg=proc_cop.stdout + proc_cop.stderr)
+            self.assertEqual((proj_rules / "AGENTS.md").read_text(encoding="utf-8"), orig_agents)
+            self.assertTrue((proj_rules / ".github" / "instructions" / "bmad-template.instructions.md").is_file())
+            self.assertEqual(run_git(proj_rules, "status", "--porcelain").stdout.strip(), "")
+
+            proc_none = subprocess.run(
+                [
+                    "cmd.exe",
+                    "/c",
+                    str(BOOTSTRAP_CMD),
+                    str(proj_rules),
+                    "--mode",
+                    "local",
+                    "--local-rules",
+                    "none",
+                    "--non-interactive",
+                    "--no-shim",
+                    "--registry",
+                    str(registry),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(proc_none.returncode, 0, msg=proc_none.stdout + proc_none.stderr)
+            self.assertEqual((proj_rules / "AGENTS.md").read_text(encoding="utf-8"), orig_agents)
+            self.assertFalse((proj_rules / ".github" / "instructions" / "bmad-template.instructions.md").exists())
+            self.assertFalse((proj_rules / ".github").exists())
+            self.assertEqual(run_git(proj_rules, "status", "--porcelain").stdout.strip(), "")
+
+            proc_agents = subprocess.run(
+                [
+                    "cmd.exe",
+                    "/c",
+                    str(BOOTSTRAP_CMD),
+                    str(proj_rules),
+                    "--mode",
+                    "local",
+                    "--local-rules",
+                    "agents",
+                    "--non-interactive",
+                    "--no-shim",
+                    "--registry",
+                    str(registry),
+                ],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(proc_agents.returncode, 0, msg=proc_agents.stdout + proc_agents.stderr)
+            self.assertIn("<!-- bmad-template:start -->", (proj_rules / "AGENTS.md").read_text(encoding="utf-8"))
+            self.assertNotIn("/AGENTS.md", (proj_rules / ".git" / "info" / "exclude").read_text(encoding="utf-8"))
+
             # 2. Real git clone, fast-forward pull, and --offline using a local git remote
             remote_repo = tmp_path / "remote-tpl"
             _copy_minimal_template(remote_repo, include_extra_skill=False)
@@ -938,6 +1094,689 @@ class InstallerTests(unittest.TestCase):
             )
             self.assertEqual(r4.returncode, 0, msg=r4.stdout + r4.stderr)
             self.assertFalse((proj3 / "skills-lock.json").exists())
+
+    def test_prompt_local_rules_target_interactive_flows_and_eof(self) -> None:
+        dummy = Path("C:/example/repo")
+
+        # 1. Empty input (Enter) -> agents; prompt mentions [Y/n] and git status
+        out = io.StringIO()
+        with patch("builtins.input", side_effect=[""]) as mock_in, redirect_stdout(out):
+            self.assertEqual(install_mod.prompt_local_rules_target(dummy), "agents")
+        self.assertIn("git status", out.getvalue())
+        self.assertIn("[Y/n]", mock_in.call_args_list[0].args[0])
+
+        # 2. Explicit y / invalid then yes -> agents with re-prompt hint
+        out = io.StringIO()
+        with patch("builtins.input", side_effect=["maybe", "yes"]), redirect_stdout(out):
+            self.assertEqual(install_mod.prompt_local_rules_target(dummy), "agents")
+        self.assertIn("Please enter y (yes) or n (no).", out.getvalue())
+
+        # 3. EOFError at prompt 1 -> agents
+        with patch("builtins.input", side_effect=EOFError()), redirect_stdout(io.StringIO()):
+            self.assertEqual(install_mod.prompt_local_rules_target(dummy), "agents")
+
+        # 4. n -> invalid -> y -> copilot; prompt 2 mentions [y/N]
+        out = io.StringIO()
+        with patch("builtins.input", side_effect=["n", "wat", "y"]) as mock_in, redirect_stdout(out):
+            self.assertEqual(install_mod.prompt_local_rules_target(dummy), "copilot")
+        self.assertIn("Please enter y (yes) or n (no).", out.getvalue())
+        self.assertIn("bmad-template.instructions.md", out.getvalue())
+        self.assertIn("[y/N]", mock_in.call_args_list[1].args[0])
+
+        # 4b. prev_managed_agents=True wording notes removing the managed block from AGENTS.md
+        out_sw = io.StringIO()
+        with patch("builtins.input", side_effect=["n", "y"]), redirect_stdout(out_sw):
+            self.assertEqual(install_mod.prompt_local_rules_target(dummy, prev_managed_agents=True), "copilot")
+        self.assertIn("remove the previously managed block from AGENTS.md", out_sw.getvalue())
+        self.assertNotIn("keep AGENTS.md untouched", out_sw.getvalue())
+
+        # 5. n -> Enter / n -> n / n -> EOFError -> none
+        for second in ("", "n", EOFError()):
+            answers = ["n", second]
+            with patch("builtins.input", side_effect=answers), redirect_stdout(io.StringIO()):
+                self.assertEqual(install_mod.prompt_local_rules_target(dummy), "none")
+
+        # 6. _stdin_is_interactive handles None and closed streams safely without crashing
+        with patch.object(sys, "stdin", None):
+            self.assertFalse(install_mod._stdin_is_interactive())
+        closed_buf = io.StringIO()
+        closed_buf.close()
+        with patch.object(sys, "stdin", closed_buf):
+            self.assertFalse(install_mod._stdin_is_interactive())
+
+        # End-to-end interactive cmd_install flows with mocked TTY
+        with tempfile.TemporaryDirectory(prefix="bmad-test-tty-") as tmp:
+            tmp_path = Path(tmp)
+            tpl = tmp_path / "tpl"
+            _copy_minimal_template(tpl, include_extra_skill=False)
+            registry = tmp_path / "registry.json"
+            original_agents = "# Upstream Rules\nKeep intact.\n"
+
+            class _FakeTTY:
+                def isatty(self) -> bool:
+                    return True
+
+            def _make_tracked_repo(name: str) -> Path:
+                p = tmp_path / name
+                p.mkdir()
+                init_git_repo(p)
+                (p / "AGENTS.md").write_text(original_agents, encoding="utf-8")
+                run_git(p, "add", "AGENTS.md")
+                run_git(p, "commit", "-m", "initial")
+                return p
+
+            # TTY: tracked AGENTS.md + Enter -> agents (not excluded)
+            p_agents = _make_tracked_repo("TtyAgents")
+            with (
+                patch.object(sys, "stdin", _FakeTTY()),
+                patch("builtins.input", side_effect=[""]),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc = install_mod.cmd_install(
+                    tpl, p_agents, mode_arg="local", project_name_arg=None, non_interactive=False, no_shim=True, registry_path=registry
+                )
+            self.assertEqual(rc, 0)
+            self.assertIn("<!-- bmad-template:start -->", (p_agents / "AGENTS.md").read_text(encoding="utf-8"))
+            self.assertFalse((p_agents / ".github" / "instructions" / "bmad-template.instructions.md").exists())
+            self.assertNotIn("/AGENTS.md", (p_agents / ".git" / "info" / "exclude").read_text(encoding="utf-8"))
+            st_a = json.loads((p_agents / "_bmad" / ".bmad-template-state.json").read_text(encoding="utf-8"))
+            self.assertEqual(st_a["local_rules_target"], "agents")
+            self.assertEqual(st_a["local_rules_file"], "AGENTS.md")
+
+            # TTY: tracked AGENTS.md + n then y -> copilot (AGENTS.md untouched)
+            p_cop = _make_tracked_repo("TtyCopilot")
+            with (
+                patch.object(sys, "stdin", _FakeTTY()),
+                patch("builtins.input", side_effect=["n", "y"]),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc = install_mod.cmd_install(
+                    tpl, p_cop, mode_arg="local", project_name_arg=None, non_interactive=False, no_shim=True, registry_path=registry
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual((p_cop / "AGENTS.md").read_text(encoding="utf-8"), original_agents)
+            self.assertTrue((p_cop / ".github" / "instructions" / "bmad-template.instructions.md").is_file())
+            self.assertEqual(run_git(p_cop, "status", "--porcelain").stdout.strip(), "")
+            st_c = json.loads((p_cop / "_bmad" / ".bmad-template-state.json").read_text(encoding="utf-8"))
+            self.assertEqual(st_c["local_rules_target"], "copilot")
+            self.assertEqual(st_c["local_rules_file"], ".github/instructions/bmad-template.instructions.md")
+
+            # Re-sync on TTY with saved "copilot" MUST NOT prompt again
+            with (
+                patch.object(sys, "stdin", _FakeTTY()),
+                patch("builtins.input", side_effect=AssertionError("should not prompt on re-sync")),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc = install_mod.cmd_install(
+                    tpl, p_cop, mode_arg=None, project_name_arg=None, non_interactive=False, no_shim=True, registry_path=registry
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual((p_cop / "AGENTS.md").read_text(encoding="utf-8"), original_agents)
+
+            # TTY: tracked AGENTS.md + n then Enter -> none (AGENTS.md untouched, no Copilot file)
+            p_none = _make_tracked_repo("TtyNone")
+            with (
+                patch.object(sys, "stdin", _FakeTTY()),
+                patch("builtins.input", side_effect=["n", ""]),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc = install_mod.cmd_install(
+                    tpl, p_none, mode_arg="local", project_name_arg=None, non_interactive=False, no_shim=True, registry_path=registry
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual((p_none / "AGENTS.md").read_text(encoding="utf-8"), original_agents)
+            self.assertFalse((p_none / ".github" / "instructions" / "bmad-template.instructions.md").exists())
+            self.assertEqual(run_git(p_none, "status", "--porcelain").stdout.strip(), "")
+            st_n = json.loads((p_none / "_bmad" / ".bmad-template-state.json").read_text(encoding="utf-8"))
+            self.assertEqual(st_n["local_rules_target"], "none")
+            self.assertIsNone(st_n["local_rules_file"])
+
+            # TTY: absent/untracked AGENTS.md MUST NOT prompt
+            p_untracked = tmp_path / "TtyUntracked"
+            p_untracked.mkdir()
+            init_git_repo(p_untracked)
+            (p_untracked / "README.md").write_text("# Hi\n", encoding="utf-8")
+            run_git(p_untracked, "add", "README.md")
+            run_git(p_untracked, "commit", "-m", "init")
+            with (
+                patch.object(sys, "stdin", _FakeTTY()),
+                patch("builtins.input", side_effect=AssertionError("should not prompt for untracked AGENTS.md")),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc = install_mod.cmd_install(
+                    tpl, p_untracked, mode_arg="local", project_name_arg=None, non_interactive=False, no_shim=True, registry_path=registry
+                )
+            self.assertEqual(rc, 0)
+            self.assertTrue((p_untracked / "AGENTS.md").is_file())
+            self.assertIn("/AGENTS.md", (p_untracked / ".git" / "info" / "exclude").read_text(encoding="utf-8"))
+            self.assertEqual(run_git(p_untracked, "status", "--porcelain").stdout.strip(), "")
+
+            # TTY: explicit --local-rules MUST NOT prompt even for tracked AGENTS.md
+            p_explicit = _make_tracked_repo("TtyExplicit")
+            with (
+                patch.object(sys, "stdin", _FakeTTY()),
+                patch("builtins.input", side_effect=AssertionError("should not prompt when --local-rules passed")),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc = install_mod.cmd_install(
+                    tpl,
+                    p_explicit,
+                    mode_arg="local",
+                    local_rules_arg="none",
+                    project_name_arg=None,
+                    non_interactive=False,
+                    no_shim=True,
+                    registry_path=registry,
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual((p_explicit / "AGENTS.md").read_text(encoding="utf-8"), original_agents)
+
+            # TTY: non_interactive=True MUST suppress prompt_local_rules_target and default to "agents"
+            p_nonint_tty = _make_tracked_repo("TtyNonInteractive")
+            with (
+                patch.object(sys, "stdin", _FakeTTY()),
+                patch("builtins.input", side_effect=AssertionError("should not prompt when non_interactive=True")),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc = install_mod.cmd_install(
+                    tpl,
+                    p_nonint_tty,
+                    mode_arg="local",
+                    project_name_arg=None,
+                    non_interactive=True,
+                    no_shim=True,
+                    registry_path=registry,
+                )
+            self.assertEqual(rc, 0)
+            self.assertIn("<!-- bmad-template:start -->", (p_nonint_tty / "AGENTS.md").read_text(encoding="utf-8"))
+            st_ni = json.loads((p_nonint_tty / "_bmad" / ".bmad-template-state.json").read_text(encoding="utf-8"))
+            self.assertEqual(st_ni["local_rules_target"], "agents")
+
+            # TTY: combined mode_arg=None flow (select "2" local -> "n" -> "y" copilot)
+            p_combined = _make_tracked_repo("TtyCombinedModeAndRules")
+            with (
+                patch.object(sys, "stdin", _FakeTTY()),
+                patch("builtins.input", side_effect=["2", "n", "y"]),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc = install_mod.cmd_install(
+                    tpl,
+                    p_combined,
+                    mode_arg=None,
+                    project_name_arg=None,
+                    non_interactive=False,
+                    no_shim=True,
+                    registry_path=registry,
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual((p_combined / "AGENTS.md").read_text(encoding="utf-8"), original_agents)
+            self.assertTrue((p_combined / ".github" / "instructions" / "bmad-template.instructions.md").is_file())
+
+    def test_local_rules_flags_validation_committed_warning_switching_and_scoped_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bmad-test-rules-matrix-") as tmp:
+            tmp_path = Path(tmp)
+            tpl = tmp_path / "tpl"
+            _copy_minimal_template(tpl, include_extra_skill=False)
+            registry = tmp_path / "registry.json"
+
+            # 1. Invalid --local-rules value -> argparse exit 2, no files modified
+            p_bad = tmp_path / "InvalidFlag"
+            p_bad.mkdir()
+            bad = run_installer(
+                str(p_bad), "--mode", "local", "--local-rules", "invalid", "--non-interactive", "--no-shim", "--registry", str(registry), template_root=tpl
+            )
+            self.assertEqual(bad.returncode, 2)
+            self.assertIn("--local-rules", bad.stderr)
+            self.assertEqual(list(p_bad.iterdir()), [])
+
+            # 2. --local-rules in committed mode (both fresh install and update) -> stderr warning, ignored, writes AGENTS.md, exit 0
+            p_com = tmp_path / "CommittedWarn"
+            p_com.mkdir()
+            init_git_repo(p_com)
+            warn = run_installer(
+                str(p_com), "--mode", "committed", "--local-rules", "copilot", "--non-interactive", "--no-shim", "--registry", str(registry), template_root=tpl
+            )
+            self.assertEqual(warn.returncode, 0, msg=warn.stdout + warn.stderr)
+            self.assertIn("Warning: --local-rules copilot is ignored in committed mode", warn.stderr)
+            self.assertIn("<!-- bmad-template:start -->", (p_com / "AGENTS.md").read_text(encoding="utf-8"))
+            self.assertFalse((p_com / ".github" / "instructions" / "bmad-template.instructions.md").exists())
+            st_com = json.loads((p_com / "_bmad" / ".bmad-template-state.json").read_text(encoding="utf-8"))
+            self.assertIsNone(st_com["local_rules_target"])
+            self.assertIsNone(st_com["local_rules_file"])
+
+            # Updating an already-installed committed project with --local-rules (without --mode) also warns and ignores
+            warn_upd = run_installer(
+                str(p_com), "--local-rules", "none", "--non-interactive", "--no-shim", "--registry", str(registry), template_root=tpl
+            )
+            self.assertEqual(warn_upd.returncode, 0, msg=warn_upd.stdout + warn_upd.stderr)
+            self.assertIn("Warning: --local-rules none is ignored in committed mode", warn_upd.stderr)
+            self.assertIn("<!-- bmad-template:start -->", (p_com / "AGENTS.md").read_text(encoding="utf-8"))
+
+            # Doctor omits local_rules in committed mode, and warns when --local-rules is passed to non-install subcommands
+            doc_com = run_installer("doctor", str(p_com), "--local-rules", "copilot", "--registry", str(registry), template_root=tpl)
+            self.assertEqual(doc_com.returncode, 0, msg=doc_com.stdout + doc_com.stderr)
+            self.assertNotIn("local_rules=", doc_com.stdout)
+            self.assertIn("Warning: --local-rules copilot is ignored for 'doctor'", doc_com.stderr)
+
+            # 3. Non-TTY fresh tracked AGENTS.md WITHOUT --non-interactive defaults to "agents" without hanging
+            p_nontty = tmp_path / "NonTtyTracked"
+            p_nontty.mkdir()
+            init_git_repo(p_nontty)
+            (p_nontty / "AGENTS.md").write_text("# Tracked\n", encoding="utf-8")
+            run_git(p_nontty, "add", "AGENTS.md")
+            run_git(p_nontty, "commit", "-m", "init")
+            nontty = run_installer(str(p_nontty), "--mode", "local", "--no-shim", "--registry", str(registry), template_root=tpl)
+            self.assertEqual(nontty.returncode, 0, msg=nontty.stdout + nontty.stderr)
+            self.assertIn("<!-- bmad-template:start -->", (p_nontty / "AGENTS.md").read_text(encoding="utf-8"))
+            self.assertNotIn("/AGENTS.md", (p_nontty / ".git" / "info" / "exclude").read_text(encoding="utf-8"))
+
+            # 4. Untracked/absent AGENTS.md: explicit copilot / none honored, target switches clean up & preserve unrelated .github files
+            p_sw = tmp_path / "SwitchUntracked"
+            p_sw.mkdir()
+            init_git_repo(p_sw)
+            (p_sw / ".github" / "workflows").mkdir(parents=True)
+            ci_file = p_sw / ".github" / "workflows" / "ci.yml"
+            ci_file.write_text("name: CI\n", encoding="utf-8")
+            run_git(p_sw, "add", ".github/workflows/ci.yml")
+            run_git(p_sw, "commit", "-m", "init")
+            local_instr = p_sw / ".github" / "instructions" / "bmad-template.instructions.md"
+
+            # Start with absent AGENTS.md + --local-rules copilot
+            r_cop = run_installer(
+                str(p_sw), "--mode", "local", "--local-rules", "copilot", "--non-interactive", "--no-shim", "--registry", str(registry), template_root=tpl
+            )
+            self.assertEqual(r_cop.returncode, 0, msg=r_cop.stdout + r_cop.stderr)
+            self.assertFalse((p_sw / "AGENTS.md").exists())
+            self.assertTrue(local_instr.is_file())
+            self.assertEqual(run_git(p_sw, "status", "--porcelain").stdout.strip(), "")
+
+            # Switch copilot -> agents: deletes Copilot file, prunes empty .github/instructions, preserves .github/workflows/ci.yml
+            r_ag = run_installer(
+                str(p_sw), "--mode", "local", "--local-rules", "agents", "--non-interactive", "--no-shim", "--registry", str(registry), template_root=tpl
+            )
+            self.assertEqual(r_ag.returncode, 0, msg=r_ag.stdout + r_ag.stderr)
+            self.assertFalse(local_instr.exists())
+            self.assertFalse((p_sw / ".github" / "instructions").exists())
+            self.assertTrue(ci_file.is_file())
+            self.assertTrue((p_sw / "AGENTS.md").is_file())
+            ex_ag = (p_sw / ".git" / "info" / "exclude").read_text(encoding="utf-8")
+            self.assertIn("/AGENTS.md", ex_ag)
+            self.assertNotIn("bmad-template.instructions.md", ex_ag)
+            self.assertEqual(run_git(p_sw, "status", "--porcelain").stdout.strip(), "")
+
+            # Switch agents -> none: deletes empty untracked AGENTS.md & drops /AGENTS.md from exclude
+            r_no = run_installer(
+                str(p_sw), "--mode", "local", "--local-rules", "none", "--non-interactive", "--no-shim", "--registry", str(registry), template_root=tpl
+            )
+            self.assertEqual(r_no.returncode, 0, msg=r_no.stdout + r_no.stderr)
+            self.assertFalse((p_sw / "AGENTS.md").exists())
+            self.assertFalse(local_instr.exists())
+            ex_no = (p_sw / ".git" / "info" / "exclude").read_text(encoding="utf-8")
+            self.assertNotIn("/AGENTS.md", ex_no)
+            self.assertNotIn("bmad-template.instructions.md", ex_no)
+            self.assertEqual(run_git(p_sw, "status", "--porcelain").stdout.strip(), "")
+
+            # 5. Scoped AGENTS.md cleanup: fresh local copilot/none install + uninstall MUST NOT strip an upstream repo's own managed block
+            for chosen in ("copilot", "none"):
+                p_up = tmp_path / f"UpstreamOwnedBlock_{chosen}"
+                p_up.mkdir()
+                init_git_repo(p_up)
+                upstream_agents = (
+                    "# Upstream Repo\n\n"
+                    "<!-- bmad-template:start -->\nUpstream committed rules\n<!-- bmad-template:end -->\n"
+                )
+                (p_up / "AGENTS.md").write_text(upstream_agents, encoding="utf-8")
+                run_git(p_up, "add", "AGENTS.md")
+                run_git(p_up, "commit", "-m", "upstream committed bmad-template block")
+
+                r_in = run_installer(
+                    str(p_up), "--mode", "local", "--local-rules", chosen, "--non-interactive", "--no-shim", "--registry", str(registry), template_root=tpl
+                )
+                self.assertEqual(r_in.returncode, 0, msg=r_in.stdout + r_in.stderr)
+                self.assertEqual((p_up / "AGENTS.md").read_text(encoding="utf-8"), upstream_agents)
+                self.assertEqual(run_git(p_up, "status", "--porcelain").stdout.strip(), "")
+
+                r_un = run_installer("uninstall", str(p_up), "--registry", str(registry), template_root=tpl)
+                self.assertEqual(r_un.returncode, 0, msg=r_un.stdout + r_un.stderr)
+                self.assertEqual((p_up / "AGENTS.md").read_text(encoding="utf-8"), upstream_agents)
+                self.assertEqual(run_git(p_up, "status", "--porcelain").stdout.strip(), "")
+
+            # 6. Direct apply_shared_rules cleanup when only legacy prev_local_rules_file="AGENTS.md" is passed
+            p_direct = tmp_path / "DirectLegacyAgentsFile"
+            p_direct.mkdir()
+            (p_direct / "AGENTS.md").write_text(
+                "# Keep\n\n<!-- bmad-template:start -->\nold rules\n<!-- bmad-template:end -->\n",
+                encoding="utf-8",
+            )
+            rel, excl = install_mod.apply_shared_rules(
+                p_direct,
+                "new rules",
+                mode="local",
+                local_rules_target="none",
+                prev_mode="local",
+                prev_local_rules_target=None,
+                prev_local_rules_file="AGENTS.md",
+            )
+            self.assertIsNone(rel)
+            self.assertFalse(excl)
+            self.assertEqual((p_direct / "AGENTS.md").read_text(encoding="utf-8"), "# Keep\n")
+
+            # 6b. apply_shared_rules fails fast with ValueError on invalid mode or local_rules_target
+            with self.assertRaises(ValueError):
+                install_mod.apply_shared_rules(p_direct, "rules", mode="invalid")
+            with self.assertRaises(ValueError):
+                install_mod.apply_shared_rules(p_direct, "rules", mode="local", local_rules_target="bogus")
+
+            # 7. Tracked LF-only AGENTS.md with BOM and extra blank lines restores byte-for-byte on cleanup/uninstall
+            p_lf = tmp_path / "TrackedLfBom"
+            p_lf.mkdir()
+            init_git_repo(p_lf)
+            run_git(p_lf, "config", "core.autocrlf", "false")
+            lf_bom_bytes = b"\xef\xbb\xbf# LF Header\n\n\n\nSection 2\n"
+            (p_lf / "AGENTS.md").write_bytes(lf_bom_bytes)
+            run_git(p_lf, "add", "AGENTS.md")
+            run_git(p_lf, "commit", "-m", "track LF BOM agents")
+
+            self.assertEqual(
+                run_installer(str(p_lf), "--mode", "local", "--local-rules", "agents", "--non-interactive", "--no-shim", "--registry", str(registry), template_root=tpl).returncode,
+                0,
+            )
+            injected_bytes = (p_lf / "AGENTS.md").read_bytes()
+            self.assertTrue(injected_bytes.startswith(b"\xef\xbb\xbf"))
+            self.assertNotIn(b"\r\n", injected_bytes)
+
+            # Uninstall from local+agents on tracked non-empty AGENTS.md restores exact LF+BOM bytes & clean git status
+            un_lf = run_installer("uninstall", str(p_lf), "--registry", str(registry), template_root=tpl)
+            self.assertEqual(un_lf.returncode, 0, msg=un_lf.stdout + un_lf.stderr)
+            self.assertEqual((p_lf / "AGENTS.md").read_bytes(), lf_bom_bytes)
+            self.assertEqual(run_git(p_lf, "status", "--porcelain").stdout.strip(), "")
+
+            # 8. Tracked managed-only AGENTS.md stays on disk as "" (never unlinked) on target switch / uninstall
+            p_monly = tmp_path / "TrackedManagedOnly"
+            p_monly.mkdir()
+            init_git_repo(p_monly)
+            (p_monly / "AGENTS.md").write_text("", encoding="utf-8")
+            run_git(p_monly, "add", "AGENTS.md")
+            run_git(p_monly, "commit", "-m", "track empty agents")
+            self.assertEqual(
+                run_installer(str(p_monly), "--mode", "local", "--local-rules", "agents", "--non-interactive", "--no-shim", "--registry", str(registry), template_root=tpl).returncode,
+                0,
+            )
+            self.assertEqual(
+                run_installer(str(p_monly), "--mode", "local", "--local-rules", "none", "--non-interactive", "--no-shim", "--registry", str(registry), template_root=tpl).returncode,
+                0,
+            )
+            self.assertTrue((p_monly / "AGENTS.md").is_file())
+            self.assertEqual((p_monly / "AGENTS.md").read_text(encoding="utf-8"), "")
+
+            # 9. Pre-existing untracked AGENTS.md with user content & fresh --local-rules none on absent AGENTS.md
+            p_pre_un = tmp_path / "PreexistingUntrackedAgents"
+            p_pre_un.mkdir()
+            init_git_repo(p_pre_un)
+            (p_pre_un / "AGENTS.md").write_text("# Local User Notes\n", encoding="utf-8")
+            self.assertEqual(
+                run_installer(str(p_pre_un), "--mode", "local", "--non-interactive", "--no-shim", "--registry", str(registry), template_root=tpl).returncode,
+                0,
+            )
+            self.assertIn("/AGENTS.md", (p_pre_un / ".git" / "info" / "exclude").read_text(encoding="utf-8"))
+            self.assertEqual(
+                run_installer(str(p_pre_un), "--mode", "local", "--local-rules", "none", "--non-interactive", "--no-shim", "--registry", str(registry), template_root=tpl).returncode,
+                0,
+            )
+            self.assertEqual((p_pre_un / "AGENTS.md").read_text(encoding="utf-8"), "# Local User Notes\n")
+            self.assertNotIn("/AGENTS.md", (p_pre_un / ".git" / "info" / "exclude").read_text(encoding="utf-8"))
+
+            p_absent_none = tmp_path / "AbsentAgentsNone"
+            p_absent_none.mkdir()
+            init_git_repo(p_absent_none)
+            self.assertEqual(
+                run_installer(str(p_absent_none), "--mode", "local", "--local-rules", "none", "--non-interactive", "--no-shim", "--registry", str(registry), template_root=tpl).returncode,
+                0,
+            )
+            self.assertFalse((p_absent_none / "AGENTS.md").exists())
+            self.assertFalse((p_absent_none / ".github" / "instructions" / "bmad-template.instructions.md").exists())
+
+            # 10. Windows case-insensitive tracked agents.md detection
+            if sys.platform == "win32":
+                p_case = tmp_path / "LowercaseTrackedAgents"
+                p_case.mkdir()
+                init_git_repo(p_case)
+                (p_case / "agents.md").write_text("# lowercase tracked\n", encoding="utf-8")
+                run_git(p_case, "add", "agents.md")
+                run_git(p_case, "commit", "-m", "track lowercase agents.md")
+                self.assertTrue(install_mod.is_git_tracked(p_case, "AGENTS.md"))
+
+            # 11. Symlinked AGENTS.md cleanup symmetry (when OS permits symlink creation)
+            p_sym = tmp_path / "SymlinkAgents"
+            p_sym.mkdir()
+            sym_target = tmp_path / "real_agents.md"
+            sym_target.write_text("# Real Target\n", encoding="utf-8")
+            try:
+                (p_sym / "AGENTS.md").symlink_to(sym_target)
+            except OSError:
+                pass
+            else:
+                install_mod.apply_shared_rules(p_sym, "sym rules", mode="local", local_rules_target="agents")
+                self.assertIn("<!-- bmad-template:start -->", sym_target.read_text(encoding="utf-8"))
+                install_mod.apply_shared_rules(
+                    p_sym, "sym rules", mode="local", local_rules_target="none", prev_mode="local", prev_local_rules_target="agents"
+                )
+                self.assertTrue((p_sym / "AGENTS.md").is_symlink())
+                self.assertEqual(sym_target.read_text(encoding="utf-8"), "# Real Target\n")
+
+    def test_local_rules_legacy_state_inference_and_update_all(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bmad-test-legacy-rules-") as tmp:
+            tmp_path = Path(tmp)
+            tpl = tmp_path / "tpl"
+            _copy_minimal_template(tpl, include_extra_skill=False)
+            registry = tmp_path / "registry.json"
+            original_agents = "# Tracked Upstream Rules\n"
+
+            def _make_tracked(name: str) -> Path:
+                p = tmp_path / name
+                p.mkdir()
+                init_git_repo(p)
+                (p / "AGENTS.md").write_text(original_agents, encoding="utf-8")
+                run_git(p, "add", "AGENTS.md")
+                run_git(p, "commit", "-m", "init")
+                return p
+
+            p_legacy = _make_tracked("LegacyCopilot")
+            p_agents = _make_tracked("SavedAgents")
+            p_none = _make_tracked("SavedNone")
+
+            # Install each repo
+            self.assertEqual(
+                run_installer(
+                    str(p_legacy), "--mode", "local", "--local-rules", "copilot", "--non-interactive", "--no-shim", "--registry", str(registry), template_root=tpl
+                ).returncode,
+                0,
+            )
+            # Simulate pre-change state file (no local_rules_target key, only local_rules_file)
+            legacy_state_path = p_legacy / "_bmad" / ".bmad-template-state.json"
+            legacy_state = json.loads(legacy_state_path.read_text(encoding="utf-8"))
+            legacy_state.pop("local_rules_target", None)
+            self.assertEqual(legacy_state["local_rules_file"], ".github/instructions/bmad-template.instructions.md")
+            legacy_state_path.write_text(json.dumps(legacy_state, indent=2) + "\n", encoding="utf-8")
+
+            self.assertEqual(
+                run_installer(
+                    str(p_agents), "--mode", "local", "--local-rules", "agents", "--non-interactive", "--no-shim", "--registry", str(registry), template_root=tpl
+                ).returncode,
+                0,
+            )
+            self.assertEqual(
+                run_installer(
+                    str(p_none), "--mode", "local", "--local-rules", "none", "--non-interactive", "--no-shim", "--registry", str(registry), template_root=tpl
+                ).returncode,
+                0,
+            )
+
+            # Mutate customization/agents-rules.md and run update-all
+            rules_file = tpl / "customization" / "agents-rules.md"
+            rules_file.write_text(rules_file.read_text(encoding="utf-8") + "\n- Updated shared rule marker.\n", encoding="utf-8")
+
+            upd = run_installer("update-all", "--no-shim", "--registry", str(registry), template_root=tpl)
+            self.assertEqual(upd.returncode, 0, msg=upd.stdout + upd.stderr)
+
+            # Legacy repo inferred copilot: AGENTS.md untouched, Copilot file updated, state migrated
+            self.assertEqual((p_legacy / "AGENTS.md").read_text(encoding="utf-8"), original_agents)
+            self.assertIn(
+                "Updated shared rule marker.",
+                (p_legacy / ".github" / "instructions" / "bmad-template.instructions.md").read_text(encoding="utf-8"),
+            )
+            self.assertEqual(run_git(p_legacy, "status", "--porcelain").stdout.strip(), "")
+            st_leg = json.loads(legacy_state_path.read_text(encoding="utf-8"))
+            self.assertEqual(st_leg["local_rules_target"], "copilot")
+
+            # Saved agents repo got updated managed block in AGENTS.md
+            self.assertIn("Updated shared rule marker.", (p_agents / "AGENTS.md").read_text(encoding="utf-8"))
+            self.assertFalse((p_agents / ".github" / "instructions" / "bmad-template.instructions.md").exists())
+
+            # Saved none repo stayed untouched with no Copilot file
+            self.assertEqual((p_none / "AGENTS.md").read_text(encoding="utf-8"), original_agents)
+            self.assertFalse((p_none / ".github" / "instructions" / "bmad-template.instructions.md").exists())
+            self.assertEqual(run_git(p_none, "status", "--porcelain").stdout.strip(), "")
+
+            # Explicit --local-rules agents overrides legacy/saved copilot
+            ov = run_installer(
+                str(p_legacy), "--local-rules", "agents", "--non-interactive", "--no-shim", "--registry", str(registry), template_root=tpl
+            )
+            self.assertEqual(ov.returncode, 0, msg=ov.stdout + ov.stderr)
+            self.assertIn("Updated shared rule marker.", (p_legacy / "AGENTS.md").read_text(encoding="utf-8"))
+            self.assertFalse((p_legacy / ".github" / "instructions" / "bmad-template.instructions.md").exists())
+            self.assertFalse((p_legacy / ".github").exists())
+            self.assertEqual(json.loads(legacy_state_path.read_text(encoding="utf-8"))["local_rules_target"], "agents")
+
+            # Doctor reports local_rules=copilot / local_rules=none / legacy inferred copilot
+            doc_none = run_installer("doctor", str(p_none), "--registry", str(registry), template_root=tpl)
+            self.assertEqual(doc_none.returncode, 0, msg=doc_none.stdout + doc_none.stderr)
+            self.assertIn("local_rules=none", doc_none.stdout)
+
+            # Legacy pre-change local install with local_rules_file="AGENTS.md" (no local_rules_target): doctor + uninstall
+            p_leg_agents = tmp_path / "LegacyUntrackedAgents"
+            p_leg_agents.mkdir()
+            init_git_repo(p_leg_agents)
+            (p_leg_agents / "README.md").write_text("# App\n", encoding="utf-8")
+            run_git(p_leg_agents, "add", "README.md")
+            run_git(p_leg_agents, "commit", "-m", "init")
+            self.assertEqual(
+                run_installer(str(p_leg_agents), "--mode", "local", "--non-interactive", "--no-shim", "--registry", str(registry), template_root=tpl).returncode,
+                0,
+            )
+            leg_ag_state_path = p_leg_agents / "_bmad" / ".bmad-template-state.json"
+            leg_ag_state = json.loads(leg_ag_state_path.read_text(encoding="utf-8"))
+            leg_ag_state.pop("local_rules_target", None)
+            self.assertEqual(leg_ag_state["local_rules_file"], "AGENTS.md")
+            leg_ag_state_path.write_text(json.dumps(leg_ag_state, indent=2) + "\n", encoding="utf-8")
+
+            doc_leg_ag = run_installer("doctor", str(p_leg_agents), "--registry", str(registry), template_root=tpl)
+            self.assertEqual(doc_leg_ag.returncode, 0, msg=doc_leg_ag.stdout + doc_leg_ag.stderr)
+            self.assertIn("local_rules=agents", doc_leg_ag.stdout)
+
+            un_leg_ag = run_installer("uninstall", str(p_leg_agents), "--registry", str(registry), template_root=tpl)
+            self.assertEqual(un_leg_ag.returncode, 0, msg=un_leg_ag.stdout + un_leg_ag.stderr)
+            self.assertFalse((p_leg_agents / "AGENTS.md").exists())
+            self.assertEqual(run_git(p_leg_agents, "status", "--porcelain").stdout.strip(), "")
+
+    def test_maintain_check_dogfood_local_rules_targets(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bmad-test-maintain-dogfood-") as tmp:
+            tmp_path = Path(tmp)
+            tpl = tmp_path / "tpl"
+            _copy_minimal_template(tpl, include_extra_skill=True)
+            init_git_repo(tpl)
+            (tpl / "AGENTS.md").write_text("# Template Repo Instructions\n", encoding="utf-8")
+            run_git(tpl, "add", "AGENTS.md")
+            run_git(tpl, "commit", "-m", "track agents")
+            registry = tmp_path / "registry.json"
+
+            # 1. local + agents: passes when synced, fails when AGENTS.md block drifts
+            r_ag = run_installer(
+                str(tpl), "--mode", "local", "--local-rules", "agents", "--non-interactive", "--no-shim", "--registry", str(registry), template_root=tpl
+            )
+            self.assertEqual(r_ag.returncode, 0, msg=r_ag.stdout + r_ag.stderr)
+            buf = io.StringIO()
+            with redirect_stdout(buf), redirect_stderr(buf):
+                self.assertEqual(maintain_mod.cmd_check(tpl), 0, msg=buf.getvalue())
+
+            orig_synced_agents = (tpl / "AGENTS.md").read_text(encoding="utf-8")
+            (tpl / "AGENTS.md").write_text("# Drifted\n", encoding="utf-8")
+            err = io.StringIO()
+            with redirect_stderr(err):
+                self.assertEqual(maintain_mod.cmd_check(tpl), 1)
+            self.assertIn("AGENTS.md managed block differs", err.getvalue())
+            (tpl / "AGENTS.md").write_text(orig_synced_agents, encoding="utf-8")
+
+            # 2. local + copilot: passes when synced, fails when Copilot file missing/drifted
+            r_cop = run_installer(
+                str(tpl), "--mode", "local", "--local-rules", "copilot", "--non-interactive", "--no-shim", "--registry", str(registry), template_root=tpl
+            )
+            self.assertEqual(r_cop.returncode, 0, msg=r_cop.stdout + r_cop.stderr)
+            buf = io.StringIO()
+            with redirect_stdout(buf), redirect_stderr(buf):
+                self.assertEqual(maintain_mod.cmd_check(tpl), 0, msg=buf.getvalue())
+
+            cop_path = tpl / ".github" / "instructions" / "bmad-template.instructions.md"
+            cop_backup = cop_path.read_text(encoding="utf-8")
+            # Content drift in Copilot file fails check
+            cop_path.write_text("---\napplyTo: \"**\"\n---\n\n<!-- bmad-template:start -->\nstale\n<!-- bmad-template:end -->\n", encoding="utf-8")
+            err = io.StringIO()
+            with redirect_stderr(err):
+                self.assertEqual(maintain_mod.cmd_check(tpl), 1)
+            self.assertIn("bmad-template.instructions.md managed block differs", err.getvalue())
+            cop_path.unlink()
+            err = io.StringIO()
+            with redirect_stderr(err):
+                self.assertEqual(maintain_mod.cmd_check(tpl), 1)
+            self.assertIn("missing .github/instructions/bmad-template.instructions.md", err.getvalue())
+            cop_path.write_text(cop_backup, encoding="utf-8")
+
+            # Legacy pre-change local state (no local_rules_target key) validates Copilot file (both pass and drift fail)
+            state_path = tpl / "_bmad" / ".bmad-template-state.json"
+            st = json.loads(state_path.read_text(encoding="utf-8"))
+            st.pop("local_rules_target", None)
+            state_path.write_text(json.dumps(st, indent=2) + "\n", encoding="utf-8")
+            buf = io.StringIO()
+            with redirect_stdout(buf), redirect_stderr(buf):
+                self.assertEqual(maintain_mod.cmd_check(tpl), 0, msg=buf.getvalue())
+            cop_path.write_text("drifted legacy copilot\n", encoding="utf-8")
+            err = io.StringIO()
+            with redirect_stderr(err):
+                self.assertEqual(maintain_mod.cmd_check(tpl), 1)
+            self.assertIn("bmad-template.instructions.md managed block differs", err.getvalue())
+            cop_path.write_text(cop_backup, encoding="utf-8")
+
+            # Invalid local_rules_target in state fails check cleanly
+            st_bad = dict(st, local_rules_target="bogus")
+            state_path.write_text(json.dumps(st_bad, indent=2) + "\n", encoding="utf-8")
+            err = io.StringIO()
+            with redirect_stderr(err):
+                self.assertEqual(maintain_mod.cmd_check(tpl), 1)
+            self.assertIn("invalid local_rules_target", err.getvalue())
+            state_path.write_text(json.dumps(st, indent=2) + "\n", encoding="utf-8")
+
+            # 3. local + none: passes with no false drift even with neither managed block in AGENTS.md nor Copilot file
+            r_none = run_installer(
+                str(tpl), "--mode", "local", "--local-rules", "none", "--non-interactive", "--no-shim", "--registry", str(registry), template_root=tpl
+            )
+            self.assertEqual(r_none.returncode, 0, msg=r_none.stdout + r_none.stderr)
+            self.assertNotIn("<!-- bmad-template:start -->", (tpl / "AGENTS.md").read_text(encoding="utf-8"))
+            self.assertFalse(cop_path.exists())
+            buf = io.StringIO()
+            with redirect_stdout(buf), redirect_stderr(buf):
+                self.assertEqual(maintain_mod.cmd_check(tpl), 0, msg=buf.getvalue())
+
+            # 4. Clean checkout (no _bmad/.bmad-template-state.json): catches drifted committed AGENTS.md managed block
+            tpl_ci = tmp_path / "tpl_ci"
+            _copy_minimal_template(tpl_ci, include_extra_skill=True)
+            (tpl_ci / "AGENTS.md").write_text(
+                "# Repo\n\n<!-- bmad-template:start -->\nstale committed block\n<!-- bmad-template:end -->\n",
+                encoding="utf-8",
+            )
+            err = io.StringIO()
+            with redirect_stderr(err):
+                self.assertEqual(maintain_mod.cmd_check(tpl_ci), 1)
+            self.assertIn("AGENTS.md managed block differs", err.getvalue())
 
 
 if __name__ == "__main__":

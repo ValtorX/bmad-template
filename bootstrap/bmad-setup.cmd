@@ -8,6 +8,7 @@ rem Usage:
 rem   bmad-setup.cmd                          Install/update in current folder
 rem   bmad-setup.cmd C:\Path\To\Project       Install/update in target folder
 rem   bmad-setup.cmd C:\Path\To\Project --mode local
+rem   bmad-setup.cmd C:\Path\To\Project --mode local --local-rules agents|copilot|none
 rem   bmad-setup.cmd update-all               Update all registered projects
 rem   bmad-setup.cmd doctor [target]          Check toolchain and project setup
 rem   bmad-setup.cmd uninstall [target]       Remove template-managed files
