@@ -1,0 +1,110 @@
+name: Release Bootstrapper
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Validate template manifest and payload
+        shell: pwsh
+        run: uv run --no-project --python 3.12 installer/maintain.py check
+
+      - name: Run installer tests
+        shell: pwsh
+        run: uv run --no-project --python 3.12 -m unittest discover -s installer/tests -v
+
+      - name: Run bmad-goal tests
+        shell: pwsh
+        run: uv run --no-project --python 3.12 --with pyyaml -m unittest discover -s custom-skills/bmad-goal/scripts/tests -v
+
+      - name: Package CRLF bmad-setup.cmd and release notes
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          $script = @'
+          import hashlib, os, textwrap, tomllib
+          from pathlib import Path
+
+          tag = os.environ["TAG"]
+          repo = os.environ["REPO"]
+          dist = Path("dist")
+          dist.mkdir(exist_ok=True)
+
+          # Normalize to CRLF so cmd.exe goto labels work reliably on Windows
+          raw = Path("bootstrap/bmad-setup.cmd").read_text(encoding="utf-8")
+          crlf = raw.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
+          out_cmd = dist / "bmad-setup.cmd"
+          out_cmd.write_bytes(crlf.encode("utf-8"))
+
+          digest = hashlib.sha256(out_cmd.read_bytes()).hexdigest()
+          (dist / "bmad-setup.cmd.sha256").write_text(f"{digest}  bmad-setup.cmd\n", encoding="utf-8")
+
+          manifest = tomllib.loads(Path("manifest.toml").read_text(encoding="utf-8-sig"))
+          tc = manifest.get("toolchain", {})
+          bmod_path = Path("upstream/skills/bmod-core-tools/bmod.toml")
+          bmad_ver = "unknown"
+          if bmod_path.is_file():
+              bmad_ver = tomllib.loads(bmod_path.read_text(encoding="utf-8-sig")).get("bmod", {}).get("version", "unknown")
+
+          download_url = f"https://github.com/{repo}/releases/latest/download/bmad-setup.cmd"
+          notes = textwrap.dedent(f"""\
+              ## Windows Quick Start
+
+              Download and run the single-file zero-admin bootstrapper inside your project folder:
+
+              **Command Prompt (`cmd`):**
+              ```cmd
+              curl.exe -fsSLo "%TEMP%\\bmad-setup.cmd" {download_url} && "%TEMP%\\bmad-setup.cmd"
+              ```
+
+              **PowerShell:**
+              ```powershell
+              curl.exe -fsSLo "$env:TEMP\\bmad-setup.cmd" {download_url}; & "$env:TEMP\\bmad-setup.cmd"
+              ```
+
+              Or download **`bmad-setup.cmd`** directly from the Assets below to inspect it before running. After the first run, `bmad-sync` is installed on your `PATH` for future updates.
+
+              ## Pinned toolchain & snapshot at `{tag}`
+
+              - **uv:** `{tc.get("uv_version", "unknown")}`
+              - **Python (via uv):** `{tc.get("python_version", "unknown")}`
+              - **PortableGit:** `{tc.get("portable_git_version", "unknown")}`
+              - **Bundled BMad snapshot:** `v{bmad_ver}` *(note: `bmad-setup.cmd` clones/pulls `main`, so future `bmad-sync` runs automatically pick up newer BMad updates without needing a new `.cmd` release)*
+
+              ## Checksum (SHA-256)
+
+              ```text
+              {digest}  bmad-setup.cmd
+              ```
+          """)
+          (dist / "release-notes.md").write_text(notes, encoding="utf-8")
+          '@
+          $script | uv run --no-project --python 3.12 python -
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$env:TAG" `
+            dist/bmad-setup.cmd `
+            dist/bmad-setup.cmd.sha256 `
+            --title "$env:TAG" `
+            --notes-file dist/release-notes.md `
+            --verify-tag

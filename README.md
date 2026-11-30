@@ -4,18 +4,28 @@ Shared / inherited BMad v7 distribution, custom skills, shared policies, and zer
 
 ## Quick Start (for developers)
 
-All you need is [`bootstrap/bmad-setup.cmd`](bootstrap/bmad-setup.cmd) — no Node.js, no Python, no Git pre-install, and **no admin rights** required.
+All you need is `bmad-setup.cmd` — no Node.js, no Python, no Git pre-install, and **no admin rights** required.
 
-1. Open a terminal in your project folder (or pass the project folder as an argument) and run:
+1. Open a terminal in your project folder and run the one-liner (downloads to `%TEMP%` so nothing extra is left in your repo and avoids browser SmartScreen prompts):
+
+   **Command Prompt (`cmd`):**
+
+   ```cmd
+   curl.exe -fsSLo "%TEMP%\bmad-setup.cmd" https://github.com/ValtorX/bmad-template/releases/latest/download/bmad-setup.cmd && "%TEMP%\bmad-setup.cmd"
+   ```
+
+   **PowerShell:**
+
+   ```powershell
+   curl.exe -fsSLo "$env:TEMP\bmad-setup.cmd" https://github.com/ValtorX/bmad-template/releases/latest/download/bmad-setup.cmd; & "$env:TEMP\bmad-setup.cmd"
+   ```
+
+   Or download [`bmad-setup.cmd`](https://github.com/ValtorX/bmad-template/releases/latest/download/bmad-setup.cmd) from the [latest release](https://github.com/ValtorX/bmad-template/releases/latest) (or inspect [`bootstrap/bmad-setup.cmd`](bootstrap/bmad-setup.cmd)) and run:
 
    ```cmd
    bmad-setup.cmd
-   ```
-
-   Or pass a specific folder:
-
-   ```cmd
    bmad-setup.cmd C:\Source\MyProject
+   bmad-setup.cmd C:\Source\MyProject --mode local
    ```
 
 2. On first run, `bmad-setup.cmd` will automatically:
@@ -95,6 +105,9 @@ uv run --no-project --python 3.12 --with pyyaml -m unittest discover -s custom-s
 
 # Refresh pinned upstream BMad skills (requires Node/npx on maintainer machine only)
 uv run --no-project --python 3.12 installer/maintain.py update-upstream
+
+# Publish a new bmad-setup.cmd GitHub Release (runs checks & attaches CRLF bmad-setup.cmd + SHA-256)
+git tag v1.0.0 && git push origin v1.0.0
 ```
 
 ## Forking & hosting elsewhere
