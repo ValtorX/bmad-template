@@ -35,7 +35,7 @@ All you need is `bmad-setup.cmd` — no Node.js, no Python, no Git pre-install, 
    - Provision Python 3.12 via `uv`, install all pinned BMad v7 + shared custom skills into `.agents/skills/`, run BMad's `setup.py`, apply inherited policies/customizations, and install a `bmad-sync` command on your `PATH`.
 
 3. Choose the git tracking mode for that project (remembered on future updates):
-   - **`committed` (default)** — for projects you own. `.agents/skills/`, `_bmad/`, `_bmad-output/`, and the managed rules block in `AGENTS.md` are ready to commit. `.claude` is locally ignored in `.git/info/exclude`.
+   - **`committed` (default)** — for projects you own. `.agents/skills/`, `_bmad/`, `_bmad-output/`, and the managed rules block in `AGENTS.md` are ready to commit. `.claude` is locally ignored in `.git/info/exclude` so Claude Code users can optionally create a `.claude` → `.agents` junction without duplicating skill files in Git.
    - **`local`** — for projects you don't own and cannot touch in git. Everything installed (`.agents/`, `_bmad/`, `_bmad-output/`, `.claude`, and local rules) is excluded via `.git/info/exclude` so `git status` stays completely clean. If the repo already tracks `AGENTS.md`, `local` mode leaves `AGENTS.md` untouched and places the shared rules in an excluded `.github/instructions/bmad-template.instructions.md` for GitHub Copilot.
 
 ### Updating projects later
@@ -57,7 +57,7 @@ You can also pass `--mode committed` or `--mode local` explicitly, `--non-intera
 - **Skill overrides:** Never edit `_bmad/custom/<skill>.toml` directly for inherited skills (re-running `bmad-sync` regenerates them). Instead, place project-specific overrides in `_bmad/custom/project/<skill>.toml` and re-run `bmad-sync` — it merges inherited defaults + project overrides using BMad v7's structural merge rules.
 - **Personal overrides:** `_bmad/custom/*.user.toml` and `_bmad/custom/config.toml` (`active_initiative`) are never touched by the installer.
 - **`AGENTS.md`:** Only content between `<!-- bmad-template:start -->` and `<!-- bmad-template:end -->` is managed. Project rules outside those markers (and inside `<!-- bmad:context -->`) are preserved.
-- **Optional Claude Code junction:** No `.claude` folder is created, and `.claude` is locally ignored in `.git/info/exclude`. Claude Code users can optionally run `mklink /J .claude .agents` in their project without dirtying git.
+- **Optional Claude Code junction:** No `.claude` folder is created, and `.claude` is locally ignored in `.git/info/exclude`. This lets Claude Code users optionally create a directory junction (`mklink /J .claude .agents`) pointing at `.agents` so Claude Code discovers all installed skills without maintaining duplicate skill files or dirtying Git.
 
 ## Included custom skills
 
