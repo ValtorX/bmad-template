@@ -161,15 +161,20 @@ class InstallerTests(unittest.TestCase):
                 orig_cmd.replace('"%PORTABLE_GIT_SFX%" -y "-o%PORTABLE_GIT_DIR%"', '"%PORTABLE_GIT_SFX%" -y ^\n  -gm2 "-o%PORTABLE_GIT_DIR%"'),
                 orig_cmd.replace('"-o%PORTABLE_GIT_DIR%"', '-gm0 "-o%PORTABLE_GIT_DIR%"'),
                 orig_cmd.replace('"-o%PORTABLE_GIT_DIR%"', '-InstallPath="%PORTABLE_GIT_DIR%"'),
+                orig_cmd.replace('"%PORTABLE_GIT_SFX%" -y "-o%PORTABLE_GIT_DIR%"', 'set "SFX_FLAGS=-y -gm2"\n"%PORTABLE_GIT_SFX%" %SFX_FLAGS% "-o%PORTABLE_GIT_DIR%"'),
             ):
                 cmd_path.write_text(bad_variant, encoding="utf-8")
                 err = io.StringIO()
                 with redirect_stderr(err):
                     self.assertEqual(maintain_mod.cmd_check(tpl), 1, msg=bad_variant)
-                self.assertIn("7zSD", err.getvalue())
-            # Comment lines (@rem / rem / ::) mentioning -gm2 alongside PORTABLE_GIT_SFX must not trigger false failures
+                self.assertIn("7zS.sfx", err.getvalue())
+            # Comment lines (@rem / rem / ::) and diagnostic echo text mentioning PORTABLE_GIT_SFX + -gm2 must not trigger false failures
             cmd_path.write_text(
-                orig_cmd + "\n@rem Never pass -gm2 to PORTABLE_GIT_SFX\nrem PORTABLE_GIT_SFX -gm2\n:: PORTABLE_GIT_SFX -gm2\n",
+                orig_cmd
+                + "\n@rem Never pass -gm2 to PORTABLE_GIT_SFX\n"
+                + "rem PORTABLE_GIT_SFX -gm2\n"
+                + ":: PORTABLE_GIT_SFX -gm2\n"
+                + "echo Do not pass %PORTABLE_GIT_SFX% the -gm2 switch\n",
                 encoding="utf-8",
             )
             ok_buf = io.StringIO()
@@ -3695,9 +3700,13 @@ class Program
             # Defect reproduction check: prove stub reproduces 7zS.sfx stopping switch parsing at -gm2
             gm2_probe_dir = tmp_path / "gm2-probe-target"
             gm2_probe_dir.mkdir()
+            probe_env = os.environ.copy()
+            for k in ("BMAD_TEST_SFX_FAIL", "BMAD_TEST_SFX_NEG_FAIL", "BMAD_TEST_SFX_EMPTY", "BMAD_TEST_SFX_LOG"):
+                probe_env.pop(k, None)
+            probe_env["BMAD_TEST_GIT_SHIM"] = str(git_shim_exe)
             p_gm2 = subprocess.run(
                 [str(fake_sfx_exe), "-y", "-gm2", f"-o{gm2_probe_dir}"],
-                env=dict(os.environ, BMAD_TEST_GIT_SHIM=str(git_shim_exe)),
+                env=probe_env,
                 capture_output=True,
                 text=True,
                 check=False,
@@ -3707,8 +3716,10 @@ class Program
             self.assertTrue((stubs_dir / "PortableGit" / "cmd" / "git.exe").is_file())
             shutil.rmtree(stubs_dir / "PortableGit")
 
-            # Prepare local template remote repo and downloaded bmad-sync.cmd
-            dl_cmd = tmp_path / "bmad-sync.cmd"
+            # Prepare local template remote repo and downloaded bmad-sync.cmd (in a directory with spaces)
+            dl_dir = tmp_path / "dl dir with spaces"
+            dl_dir.mkdir()
+            dl_cmd = dl_dir / "bmad-sync.cmd"
             dl_cmd.write_bytes(
                 BOOTSTRAP_CMD.read_text(encoding="utf-8").replace("\r\n", "\n").replace("\n", "\r\n").encode("utf-8")
             )
@@ -3793,20 +3804,38 @@ class Program
                     return []
                 return [line.strip() for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
+            def _run_cmd_script(
+                script: Path,
+                *script_args: str,
+                env: dict[str, str],
+                cwd: Path = empty_cwd,
+            ) -> subprocess.CompletedProcess[str]:
+                # Wrap the full command with /s /c "..." so cmd.exe strips only the outer quotes even when
+                # both script and argument paths contain spaces (e.g. TEMP under C:\Users\Jane Doe).
+                inner = subprocess.list2cmdline([str(script), *script_args])
+                return subprocess.run(
+                    f'cmd.exe /s /c "{inner}"',
+                    cwd=str(cwd),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    check=False,
+                )
+
             # Case 1: Default downloaded first run (no subcommand, shims enabled) with Git absent from minimal PATH
             cache1 = tmp_path / "cache-fresh"
             bin1 = tmp_path / "bin-fresh"
             sfx_log1 = tmp_path / "sfx1.log"
             upath_log1 = tmp_path / "upath1.log"
-            reg1 = tmp_path / "reg1.json"
-            p1 = subprocess.run(
-                ["cmd.exe", "/c", str(dl_cmd), "--registry", str(reg1)],
-                cwd=str(empty_cwd),
+            reg1_dir = tmp_path / "reg dir with spaces"
+            reg1_dir.mkdir()
+            reg1 = reg1_dir / "reg1.json"
+            p1 = _run_cmd_script(
+                dl_cmd,
+                "--registry",
+                str(reg1),
                 env=_make_env(cache1, bin1, sfx_log1, upath_log1),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                check=False,
             )
             self.assertEqual(p1.returncode, 0, msg=p1.stdout + p1.stderr)
             self.assertIn("Bootstrap complete!", p1.stdout)
@@ -3837,14 +3866,13 @@ class Program
             sfx_log2 = tmp_path / "sfx2.log"
             upath_log2 = tmp_path / "upath2.log"
             reg2 = tmp_path / "reg2.json"
-            p2 = subprocess.run(
-                ["cmd.exe", "/c", str(dl_cmd), "bootstrap", "--no-shim", "--registry", str(reg2)],
-                cwd=str(empty_cwd),
+            p2 = _run_cmd_script(
+                dl_cmd,
+                "bootstrap",
+                "--no-shim",
+                "--registry",
+                str(reg2),
                 env=_make_env(cache2, bin2, sfx_log2, upath_log2, BMAD_GIT_SHA256=None),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                check=False,
             )
             self.assertEqual(p2.returncode, 0, msg=p2.stdout + p2.stderr)
             self.assertIn("skipping SHA-256 check", p2.stdout)
@@ -3864,9 +3892,11 @@ class Program
             sfx_log3 = tmp_path / "sfx3.log"
             upath_log3 = tmp_path / "upath3.log"
             unreachable_sfx = (tmp_path / "must-not-be-downloaded.7z.exe").as_uri()
-            p3 = subprocess.run(
-                ["cmd.exe", "/c", str(dl_cmd), "bootstrap", "--registry", str(reg2)],
-                cwd=str(empty_cwd),
+            p3 = _run_cmd_script(
+                dl_cmd,
+                "bootstrap",
+                "--registry",
+                str(reg2),
                 env=_make_env(
                     cache2,
                     bin2,
@@ -3875,10 +3905,6 @@ class Program
                     BMAD_GIT_URL=unreachable_sfx,
                     BMAD_GIT_SHA256="1" * 64,
                 ),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                check=False,
             )
             self.assertEqual(p3.returncode, 0, msg=p3.stdout + p3.stderr)
             self.assertEqual(_read_lines(sfx_log3), [])
@@ -3887,9 +3913,11 @@ class Program
             # 3b: Actual fresh-terminal case where <cache>\git\cmd is already on PATH (lines 191-192)
             sfx_log3_onpath = tmp_path / "sfx3-onpath.log"
             upath_log3_onpath = tmp_path / "upath3-onpath.log"
-            p3_onpath = subprocess.run(
-                ["cmd.exe", "/c", str(dl_cmd), "bootstrap", "--registry", str(reg2)],
-                cwd=str(empty_cwd),
+            p3_onpath = _run_cmd_script(
+                dl_cmd,
+                "bootstrap",
+                "--registry",
+                str(reg2),
                 env=_make_env(
                     cache2,
                     bin2,
@@ -3899,10 +3927,6 @@ class Program
                     BMAD_GIT_URL=unreachable_sfx,
                     BMAD_GIT_SHA256="1" * 64,
                 ),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                check=False,
             )
             self.assertEqual(p3_onpath.returncode, 0, msg=p3_onpath.stdout + p3_onpath.stderr)
             self.assertEqual(_read_lines(sfx_log3_onpath), [])
@@ -3910,9 +3934,11 @@ class Program
 
             # 3c/3d: Re-run with BMAD_SKIP_USER_PATH=1 and with --no-shim skips User PATH updates
             upath_log3_skip = tmp_path / "upath3-skip.log"
-            p3_skip = subprocess.run(
-                ["cmd.exe", "/c", str(dl_cmd), "bootstrap", "--registry", str(reg2)],
-                cwd=str(empty_cwd),
+            p3_skip = _run_cmd_script(
+                dl_cmd,
+                "bootstrap",
+                "--registry",
+                str(reg2),
                 env=_make_env(
                     cache2,
                     bin2,
@@ -3921,19 +3947,18 @@ class Program
                     BMAD_GIT_URL=unreachable_sfx,
                     BMAD_SKIP_USER_PATH="1",
                 ),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                check=False,
             )
             self.assertEqual(p3_skip.returncode, 0, msg=p3_skip.stdout + p3_skip.stderr)
             self.assertEqual(_read_lines(sfx_log3), [])
             self.assertEqual(_read_lines(upath_log3_skip), [])
 
             upath_log3_noshim = tmp_path / "upath3-noshim.log"
-            p3_noshim = subprocess.run(
-                ["cmd.exe", "/c", str(dl_cmd), "bootstrap", "--no-shim", "--registry", str(reg2)],
-                cwd=str(empty_cwd),
+            p3_noshim = _run_cmd_script(
+                dl_cmd,
+                "bootstrap",
+                "--no-shim",
+                "--registry",
+                str(reg2),
                 env=_make_env(
                     cache2,
                     bin2,
@@ -3941,10 +3966,6 @@ class Program
                     upath_log3_noshim,
                     BMAD_GIT_URL=unreachable_sfx,
                 ),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                check=False,
             )
             self.assertEqual(p3_noshim.returncode, 0, msg=p3_noshim.stdout + p3_noshim.stderr)
             self.assertEqual(_read_lines(sfx_log3), [])
@@ -3956,14 +3977,12 @@ class Program
             sfx_log4 = tmp_path / "sfx4.log"
             upath_log4 = tmp_path / "upath4.log"
             reg4 = tmp_path / "reg4.json"
-            p4 = subprocess.run(
-                ["cmd.exe", "/c", str(dl_cmd), "bootstrap", "--registry", str(reg4)],
-                cwd=str(empty_cwd),
+            p4 = _run_cmd_script(
+                dl_cmd,
+                "bootstrap",
+                "--registry",
+                str(reg4),
                 env=_make_env(cache4, bin4, sfx_log4, upath_log4),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                check=False,
             )
             self.assertEqual(p4.returncode, 0, msg=p4.stdout + p4.stderr)
             self.assertIn("PortableGit installed and added to your user PATH.", p4.stdout)
@@ -3980,9 +3999,12 @@ class Program
             # Fresh-terminal re-run on the spaces+parens cache exercises :repo_update with parens in BMAD_GIT_EXE and REPO_DIR
             sfx_log4_rerun = tmp_path / "sfx4-rerun.log"
             upath_log4_rerun = tmp_path / "upath4-rerun.log"
-            p4_rerun = subprocess.run(
-                ["cmd.exe", "/c", str(dl_cmd), "bootstrap", "--no-shim", "--registry", str(reg4)],
-                cwd=str(empty_cwd),
+            p4_rerun = _run_cmd_script(
+                dl_cmd,
+                "bootstrap",
+                "--no-shim",
+                "--registry",
+                str(reg4),
                 env=_make_env(
                     cache4,
                     bin4,
@@ -3991,10 +4013,6 @@ class Program
                     BMAD_GIT_URL=unreachable_sfx,
                     BMAD_GIT_SHA256="1" * 64,
                 ),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                check=False,
             )
             self.assertEqual(p4_rerun.returncode, 0, msg=p4_rerun.stdout + p4_rerun.stderr)
             self.assertIn("Bootstrap complete!", p4_rerun.stdout)
@@ -4014,9 +4032,12 @@ class Program
             (cache4 / "repo" / "advance.txt").write_text("local-diverge\n", encoding="utf-8")
             run_git(cache4 / "repo", "add", "advance.txt")
             run_git(cache4 / "repo", "commit", "-m", "local-diverge")
-            p4_div = subprocess.run(
-                ["cmd.exe", "/c", str(dl_cmd), "bootstrap", "--no-shim", "--registry", str(reg4)],
-                cwd=str(empty_cwd),
+            p4_div = _run_cmd_script(
+                dl_cmd,
+                "bootstrap",
+                "--no-shim",
+                "--registry",
+                str(reg4),
                 env=_make_env(
                     cache4,
                     bin4,
@@ -4025,10 +4046,6 @@ class Program
                     BMAD_GIT_URL=unreachable_sfx,
                     BMAD_GIT_SHA256="1" * 64,
                 ),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                check=False,
             )
             self.assertNotEqual(p4_div.returncode, 0, msg=p4_div.stdout + p4_div.stderr)
             self.assertIn("could not fast-forward", p4_div.stdout + p4_div.stderr)
@@ -4039,14 +4056,12 @@ class Program
             bin5a = tmp_path / "bin-offline"
             sfx_log5a = tmp_path / "sfx5a.log"
             upath_log5a = tmp_path / "upath5a.log"
-            p5a = subprocess.run(
-                ["cmd.exe", "/c", str(dl_cmd), "bootstrap", "--offline", "--no-shim"],
-                cwd=str(empty_cwd),
+            p5a = _run_cmd_script(
+                dl_cmd,
+                "bootstrap",
+                "--offline",
+                "--no-shim",
                 env=_make_env(cache5a, bin5a, sfx_log5a, upath_log5a),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                check=False,
             )
             self.assertEqual(p5a.returncode, 1, msg=p5a.stdout + p5a.stderr)
             self.assertIn("--offline was specified", p5a.stdout + p5a.stderr)
@@ -4067,14 +4082,11 @@ class Program
             bin5b = tmp_path / "bin-sha-preserve"
             sfx_log5b = tmp_path / "sfx5b.log"
             upath_log5b = tmp_path / "upath5b.log"
-            p5b = subprocess.run(
-                ["cmd.exe", "/c", str(dl_cmd), "bootstrap", "--no-shim"],
-                cwd=str(empty_cwd),
+            p5b = _run_cmd_script(
+                dl_cmd,
+                "bootstrap",
+                "--no-shim",
                 env=_make_env(cache5b, bin5b, sfx_log5b, upath_log5b, BMAD_GIT_SHA256="a" * 64),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                check=False,
             )
             self.assertEqual(p5b.returncode, 1, msg=p5b.stdout + p5b.stderr)
             self.assertIn("SHA-256", p5b.stdout + p5b.stderr)
@@ -4095,14 +4107,11 @@ class Program
             bin5c = tmp_path / "bin-dl-fail"
             sfx_log5c = tmp_path / "sfx5c.log"
             upath_log5c = tmp_path / "upath5c.log"
-            p5c = subprocess.run(
-                ["cmd.exe", "/c", str(dl_cmd), "bootstrap", "--no-shim"],
-                cwd=str(empty_cwd),
+            p5c = _run_cmd_script(
+                dl_cmd,
+                "bootstrap",
+                "--no-shim",
                 env=_make_env(cache5c, bin5c, sfx_log5c, upath_log5c, BMAD_GIT_URL=unreachable_sfx),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                check=False,
             )
             self.assertEqual(p5c.returncode, 1, msg=p5c.stdout + p5c.stderr)
             self.assertIn("Failed to download PortableGit", p5c.stdout + p5c.stderr)
@@ -4118,14 +4127,11 @@ class Program
             bin5d = tmp_path / "bin-sfx-fail"
             sfx_log5d = tmp_path / "sfx5d.log"
             upath_log5d = tmp_path / "upath5d.log"
-            p5d = subprocess.run(
-                ["cmd.exe", "/c", str(dl_cmd), "bootstrap", "--no-shim"],
-                cwd=str(empty_cwd),
+            p5d = _run_cmd_script(
+                dl_cmd,
+                "bootstrap",
+                "--no-shim",
                 env=_make_env(cache5d, bin5d, sfx_log5d, upath_log5d, BMAD_TEST_SFX_FAIL="1"),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                check=False,
             )
             self.assertEqual(p5d.returncode, 1, msg=p5d.stdout + p5d.stderr)
             self.assertIn("Failed to extract PortableGit", p5d.stdout + p5d.stderr)
@@ -4142,14 +4148,11 @@ class Program
             bin5e_neg = tmp_path / "bin-sfx-neg-fail"
             sfx_log5e_neg = tmp_path / "sfx5e-neg.log"
             upath_log5e_neg = tmp_path / "upath5e-neg.log"
-            p5e_neg = subprocess.run(
-                ["cmd.exe", "/c", str(dl_cmd), "bootstrap", "--no-shim"],
-                cwd=str(empty_cwd),
+            p5e_neg = _run_cmd_script(
+                dl_cmd,
+                "bootstrap",
+                "--no-shim",
                 env=_make_env(cache5e_neg, bin5e_neg, sfx_log5e_neg, upath_log5e_neg, BMAD_TEST_SFX_NEG_FAIL="1"),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                check=False,
             )
             self.assertEqual(p5e_neg.returncode, 1, msg=p5e_neg.stdout + p5e_neg.stderr)
             self.assertIn("Failed to extract PortableGit", p5e_neg.stdout + p5e_neg.stderr)
@@ -4165,14 +4168,11 @@ class Program
             bin5e = tmp_path / "bin-sfx-empty"
             sfx_log5e = tmp_path / "sfx5e.log"
             upath_log5e = tmp_path / "upath5e.log"
-            p5e = subprocess.run(
-                ["cmd.exe", "/c", str(dl_cmd), "bootstrap", "--no-shim"],
-                cwd=str(empty_cwd),
+            p5e = _run_cmd_script(
+                dl_cmd,
+                "bootstrap",
+                "--no-shim",
                 env=_make_env(cache5e, bin5e, sfx_log5e, upath_log5e, BMAD_TEST_SFX_EMPTY="1"),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                check=False,
             )
             self.assertEqual(p5e.returncode, 1, msg=p5e.stdout + p5e.stderr)
             self.assertIn("git.exe was not found", p5e.stdout + p5e.stderr)
