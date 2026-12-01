@@ -43,7 +43,7 @@ This repository dogfoods its own BMad installation in **`local` mode** with `--l
 
 ## Verification commands
 
-Run all three after any change to the bootstrapper, installer, skills, policies, or manifest:
+Run all four after any change to the bootstrapper, installer, skills, policies, or manifest:
 
 ```powershell
 # 1. Validate manifest, bootstrap pins, skills, TOML overrides, and policy refs
@@ -54,6 +54,9 @@ uv run --no-project --python 3.12 -m unittest discover -s installer\tests -v
 
 # 3. Run bmad-goal custom skill unit tests
 uv run --no-project --python 3.12 --with pyyaml -m unittest discover -s custom-skills\bmad-goal\scripts\tests -v
+
+# 4. Run azure-devops-sync custom skill unit tests
+uv run --no-project --python 3.12 -m unittest discover -s custom-skills\azure-devops-sync\scripts\tests -v
 ```
 
 To re-sync this repository's local dogfooded BMad installation after changing `custom-skills/`, `upstream/skills/`, or `customization/`:

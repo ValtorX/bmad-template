@@ -1633,6 +1633,126 @@ def identity_matches(current: Any, desired: str) -> bool:
     return any(value.strip().lower() == wanted for value in candidates if value)
 
 
+def _extract_identity_value(value: Any) -> str | None:
+    """Resolve an Azure DevOps identity object or string to a clean assignee string, or None."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        stripped = value.strip()
+        return stripped or None
+    if isinstance(value, dict):
+        if value.get("inactive") is True:
+            return None
+        for key in ("uniqueName", "mailAddress", "principalName", "displayName"):
+            raw = value.get(key)
+            if isinstance(raw, str):
+                stripped = raw.strip()
+                if stripped:
+                    return stripped
+    return None
+
+
+def _inspect_parent_create_defaults(
+    parent: dict[str, Any] | None,
+    target_project: str | None = None,
+) -> tuple[dict[str, str], set[str]]:
+    """Extract create-time defaults and cross-project skipped classification fields from a parent."""
+    if not isinstance(parent, dict):
+        return {}, set()
+    fields = parent.get("fields")
+    if not isinstance(fields, dict):
+        return {}, set()
+
+    defaults: dict[str, str] = {}
+    skipped_cross_project: set[str] = set()
+    raw_parent_project = fields.get("System.TeamProject")
+    parent_project = raw_parent_project.strip() if isinstance(raw_parent_project, str) else ""
+    expected_project = target_project.strip() if isinstance(target_project, str) else ""
+    project_mismatch = bool(
+        parent_project
+        and expected_project
+        and parent_project.lower() != expected_project.lower()
+    )
+    for field_name in (FIELD_AREA, FIELD_ITERATION):
+        raw = fields.get(field_name)
+        if not isinstance(raw, str):
+            continue
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        root_segment = stripped.split("\\", 1)[0].strip()
+        root_mismatch = bool(
+            expected_project and root_segment.lower() != expected_project.lower()
+        )
+        if project_mismatch or root_mismatch:
+            skipped_cross_project.add(field_name)
+        else:
+            defaults[field_name] = stripped
+
+    assignee = _extract_identity_value(fields.get(FIELD_ASSIGNED_TO))
+    if assignee:
+        defaults[FIELD_ASSIGNED_TO] = assignee
+    return defaults, skipped_cross_project
+
+
+def _parent_create_defaults(
+    parent: dict[str, Any] | None,
+    target_project: str | None = None,
+) -> dict[str, str]:
+    """Extract create-time default area, iteration, and assignee fields from a parent work item."""
+    defaults, _ = _inspect_parent_create_defaults(parent, target_project=target_project)
+    return defaults
+
+
+def _resolve_create_fields(
+    desired_fields: dict[str, Any],
+    parent_defaults: dict[str, str],
+) -> dict[str, Any]:
+    """Return create-time fields with parent defaults applied for omitted CLI flags."""
+    resolved = dict(desired_fields)
+    for field_name in (FIELD_AREA, FIELD_ITERATION, FIELD_ASSIGNED_TO):
+        existing = resolved.get(field_name)
+        if isinstance(existing, str):
+            stripped = existing.strip()
+            if stripped:
+                resolved[field_name] = stripped
+                continue
+            resolved.pop(field_name, None)
+        elif existing is not None:
+            continue
+        if field_name in parent_defaults:
+            resolved[field_name] = parent_defaults[field_name]
+    return resolved
+
+
+def _format_create_fields_summary(
+    create_fields: dict[str, Any],
+    desired_fields: dict[str, Any],
+    offline: bool = False,
+    skipped_cross_project: Iterable[str] = (),
+) -> str:
+    skipped_set = set(skipped_cross_project)
+    parts: list[str] = []
+    for label, field_name in (
+        ("assignee", FIELD_ASSIGNED_TO),
+        ("iteration", FIELD_ITERATION),
+        ("area", FIELD_AREA),
+    ):
+        value = create_fields.get(field_name)
+        if isinstance(value, str) and value.strip():
+            raw_desired = desired_fields.get(field_name)
+            is_override = isinstance(raw_desired, str) and bool(raw_desired.strip())
+            source = "override" if is_override else "inherited"
+            parts.append(f"{label}={value.strip()} ({source})")
+        elif offline:
+            parts.append(f"{label}=(parent unknown; offline)")
+        elif field_name in skipped_set:
+            parts.append(f"{label}=(skipped; cross-project parent)")
+        else:
+            parts.append(f"{label}=(unset)")
+    return ", ".join(parts)
+
+
 def build_desired(story: Story, args: argparse.Namespace) -> dict[str, Any]:
     description = markdown_to_html(story.description_markdown(include_context=not args.no_context))
     acceptance = markdown_to_html(story.acceptance_criteria) if story.acceptance_criteria else ""
@@ -1653,13 +1773,16 @@ def build_desired(story: Story, args: argparse.Namespace) -> dict[str, Any]:
     }
     if state:
         payload[FIELD_STATE] = state
-    # Only sent when supplied, so an unset flag never wipes a value set by hand in ADO.
-    if args.area_path:
-        payload[FIELD_AREA] = args.area_path
-    if args.iteration_path:
-        payload[FIELD_ITERATION] = args.iteration_path
-    if args.assigned_to:
-        payload[FIELD_ASSIGNED_TO] = args.assigned_to
+    # Only sent when supplied (non-blank), so an unset flag never wipes a value set by hand in ADO.
+    area_path = args.area_path.strip() if isinstance(args.area_path, str) else ""
+    iteration_path = args.iteration_path.strip() if isinstance(args.iteration_path, str) else ""
+    assigned_to = args.assigned_to.strip() if isinstance(args.assigned_to, str) else ""
+    if area_path:
+        payload[FIELD_AREA] = area_path
+    if iteration_path:
+        payload[FIELD_ITERATION] = iteration_path
+    if assigned_to:
+        payload[FIELD_ASSIGNED_TO] = assigned_to
     if story.points is not None:
         payload[args.points_field] = story.points
 
@@ -1974,6 +2097,7 @@ def sync(
     args: argparse.Namespace,
     parent_ids: Sequence[int] | None = None,
     prefetched_children: dict[int, list[dict[str, Any]]] | None = None,
+    prefetched_parents: dict[int, dict[str, Any]] | None = None,
 ) -> int:
     if parent_ids is None:
         if args.parent_id is None:
@@ -2009,14 +2133,30 @@ def sync(
     children_index: dict[int, dict[str, dict[str, dict[str, Any]]]] = {}
     children_by_parent_id: dict[int, dict[int, dict[str, Any]]] = {}
     items_by_id: dict[int, dict[str, Any]] = {}
+    parent_defaults_by_id: dict[int, dict[str, str]] = {}
+    skipped_cross_project_by_id: dict[int, set[str]] = {}
+    is_offline = bool(args.dry_run and getattr(args, "offline", False))
+    target_project = (
+        getattr(args, "project", None)
+        or getattr(client, "_project", None)
+        or getattr(client, "project", None)
+    )
 
-    if not (args.dry_run and args.offline):
+    if not is_offline:
         unique_parents = list(dict.fromkeys(resolved_parents))
         for pid in unique_parents:
+            parent_item: dict[str, Any] | None = None
             if prefetched_children is not None and pid in prefetched_children:
                 records = prefetched_children[pid]
+                if prefetched_parents is not None:
+                    parent_item = prefetched_parents.get(pid)
             else:
-                _, records = find_existing_children(client, pid, args.points_field)
+                parent_item, records = find_existing_children(client, pid, args.points_field)
+            defaults, skipped_cp = _inspect_parent_create_defaults(
+                parent_item, target_project=target_project
+            )
+            parent_defaults_by_id[pid] = defaults
+            skipped_cross_project_by_id[pid] = skipped_cp
             children_index[pid] = _index_children(records)
             by_id = children_by_parent_id.setdefault(pid, {})
             for record in records:
@@ -2100,7 +2240,7 @@ def sync(
                 if (
                     current is None
                     and story.ado_work_item_id is not None
-                    and not (args.dry_run and args.offline)
+                    and not is_offline
                 ):
                     print(
                         f"WARNING: {story.display_label} has ado_work_item_id={story.ado_work_item_id} "
@@ -2111,7 +2251,7 @@ def sync(
 
         if args.points_only:
             if current is None:
-                if story.ado_work_item_id is not None and not (args.dry_run and args.offline):
+                if story.ado_work_item_id is not None and not is_offline:
                     print(
                         f"WARNING: {story.display_label} has ado_work_item_id={story.ado_work_item_id}, "
                         f"which is not a child of parent #{parent_id}.",
@@ -2162,8 +2302,16 @@ def sync(
         work_item_type = resolve_work_item_type(story, args.work_item_type)
 
         if current is None:
+            parent_defaults = parent_defaults_by_id.get(parent_id, {})
+            create_fields = _resolve_create_fields(desired["fields"], parent_defaults)
+            fields_summary = _format_create_fields_summary(
+                create_fields,
+                desired["fields"],
+                offline=is_offline,
+                skipped_cross_project=skipped_cross_project_by_id.get(parent_id, ()),
+            )
             operations = []
-            for field_name, value in desired["fields"].items():
+            for field_name, value in create_fields.items():
                 # State is applied after creation so a New -> Closed transition cannot fail it.
                 if field_name == FIELD_STATE or value == "":
                     continue
@@ -2187,6 +2335,7 @@ def sync(
                     f"  [dry-run] CREATE  [{work_item_type}] {story.work_item_title}  "
                     f"(parent #{parent_id}, state -> {desired['state'] or 'default'})"
                 )
+                print(f"    {fields_summary}")
                 if not getattr(args, "no_write_metadata", False):
                     if story.record_path is not None:
                         print(
@@ -2223,6 +2372,7 @@ def sync(
                 f"  CREATED #{new_id}  [{work_item_type}] {story.work_item_title}  "
                 f"(parent #{parent_id}, state -> {desired['state'] or 'default'})"
             )
+            print(f"    {fields_summary}")
             created += 1
             continue
 
@@ -2401,14 +2551,22 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--area-path",
         default="",
-        help="System.AreaPath, e.g. 'MyProject\\\\Platform'. Applied on create AND update. Omit to leave untouched.",
+        help=(
+            "System.AreaPath, e.g. 'MyProject\\\\Platform'. When omitted, new child items "
+            "inherit the confirmed parent's area path on creation (when in the same project) "
+            "while existing items remain untouched on update. When supplied, overrides the "
+            "parent value on create AND update."
+        ),
     )
     parser.add_argument(
         "--iteration-path",
         default="",
         help=(
             "System.IterationPath, e.g. 'MyProject\\\\Sprint 42'. Must be the full backslash "
-            "path starting with the project name. Applied on create AND update."
+            "path starting with the project name. When omitted, new child items inherit the "
+            "confirmed parent's sprint/iteration path on creation (when in the same project) "
+            "while existing items remain untouched on update. When supplied, overrides the "
+            "parent value on create AND update."
         ),
     )
     parser.add_argument(
@@ -2416,7 +2574,9 @@ def build_parser() -> argparse.ArgumentParser:
         default="",
         help=(
             "System.AssignedTo — use the account UPN/email (e.g. user@example.com). "
-            "Applied on create AND update. Omit to leave untouched."
+            "When omitted, new child items inherit the confirmed parent's assignee on creation "
+            "while existing items remain untouched on update. When supplied, overrides the "
+            "parent value on create AND update."
         ),
     )
     parser.add_argument("--tag-prefix", default="bmad", help="Base tag applied to every synced item.")
@@ -2925,10 +3085,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
 
     total = sum(story.points for story in stories if story.points is not None)
+    iteration_arg = args.iteration_path.strip() if isinstance(args.iteration_path, str) else ""
+    area_arg = args.area_path.strip() if isinstance(args.area_path, str) else ""
+    assigned_arg = args.assigned_to.strip() if isinstance(args.assigned_to, str) else ""
+    if args.points_only:
+        iteration_banner = area_banner = assignee_banner = "(unchanged)"
+    else:
+        if args.print_html:
+            default_field_label = "(unchanged)"
+        elif args.dry_run and args.offline:
+            default_field_label = "(parent unknown; offline)"
+        else:
+            default_field_label = "(inherit from parent on create; unchanged on update)"
+        iteration_banner = iteration_arg or default_field_label
+        area_banner = area_arg or default_field_label
+        assignee_banner = assigned_arg or default_field_label
     print(
-        f"\nIteration : {args.iteration_path or '(unchanged)'}"
-        f"\nArea      : {args.area_path or '(unchanged)'}"
-        f"\nAssignee  : {args.assigned_to or '(unchanged)'}"
+        f"\nIteration : {iteration_banner}"
+        f"\nArea      : {area_banner}"
+        f"\nAssignee  : {assignee_banner}"
         f"\nPoints    : {total} total across {len(stories) - len(missing_points)}/{len(stories)} items"
         f" -> {args.points_field}"
     )
@@ -2984,10 +3159,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     client = AdoClient(args.org_url, args.project, *auth)
     try:
         prefetched_children: dict[int, list[dict[str, Any]]] = {}
+        prefetched_parents: dict[int, dict[str, Any]] = {}
         for parent_id in dict.fromkeys(resolved_parents):
             parent, children = find_existing_children(client, parent_id, args.points_field)
+            prefetched_parents[parent_id] = parent
             prefetched_children[parent_id] = children
-            parent_fields = parent.get("fields", {})
+            raw_parent_fields = parent.get("fields") if isinstance(parent, dict) else None
+            parent_fields = raw_parent_fields if isinstance(raw_parent_fields, dict) else {}
             print(
                 f"Parent #{parent_id}: [{parent_fields.get('System.WorkItemType')}] "
                 f"{parent_fields.get(FIELD_TITLE)}  ({parent_fields.get('System.TeamProject')})"
@@ -2999,6 +3177,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             args,
             parent_ids=resolved_parents,
             prefetched_children=prefetched_children,
+            prefetched_parents=prefetched_parents,
         )
     except (AdoError, OSError, UnicodeDecodeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

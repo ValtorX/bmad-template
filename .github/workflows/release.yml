@@ -30,6 +30,10 @@ jobs:
         shell: pwsh
         run: uv run --no-project --python 3.12 --with pyyaml -m unittest discover -s custom-skills/bmad-goal/scripts/tests -v
 
+      - name: Run azure-devops-sync tests
+        shell: pwsh
+        run: uv run --no-project --python 3.12 -m unittest discover -s custom-skills/azure-devops-sync/scripts/tests -v
+
       - name: Package CRLF bmad-sync.cmd and release notes
         shell: pwsh
         env:

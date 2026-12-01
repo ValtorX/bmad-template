@@ -99,6 +99,7 @@ uv run --no-project --python 3.12 installer/maintain.py check
 # Run installer & custom skill test suites
 uv run --no-project --python 3.12 -m unittest discover -s installer/tests -v
 uv run --no-project --python 3.12 --with pyyaml -m unittest discover -s custom-skills/bmad-goal/scripts/tests -v
+uv run --no-project --python 3.12 -m unittest discover -s custom-skills/azure-devops-sync/scripts/tests -v
 
 # Refresh pinned upstream BMad skills (requires Node/npx on maintainer machine only)
 uv run --no-project --python 3.12 installer/maintain.py update-upstream

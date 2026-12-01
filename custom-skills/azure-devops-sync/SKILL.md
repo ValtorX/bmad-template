@@ -19,7 +19,8 @@ The bundled sync utility is
   shared parent, or `--parent-map group=ID,item=ID` per group/item). The utility has no default
   parent ID and refuses to run if any selected group or item lacks a confirmed parent.
 - Reconcile with a live `--dry-run` before writing. Confirm every printed parent ID, parent title,
-  project, work item type (`Bug` vs `User Story`), and planned metadata write-back.
+  project, work item type (`Bug` vs `User Story`), resolved create-time assignee/sprint/area path,
+  and planned metadata write-back.
 - Sign in with `az login` first: the utility's default `--auth auto` uses that Entra token (read
   with `az account get-access-token`, never printed) and needs no PAT. Use `--auth entra` to
   require it. Only when `az` is missing or not signed in does it fall back to a PAT (`--auth pat`
@@ -80,11 +81,21 @@ Optional selection filters:
   `forge-*.md` brief.
 - `--only <list>` — comma-separated story numbers/ranges (`2,4,11-16,17a`) or item slugs.
 
-### Work item type mapping & frontmatter metadata write-back
+### Work item type mapping, parent field inheritance & metadata write-back
 
 - **Work item types:** Default `--work-item-type auto` creates `"Bug"` for `type: bugfix` /
   `type: bug` / `bug-*` records and `"User Story"` for all other items. Pass an explicit
   `--work-item-type "User Story"` (or `"Bug"`) to override all selected items.
+- **Parent field inheritance (creation defaults):** When creating new child work items,
+  `System.AssignedTo`, `System.IterationPath` (sprint), and `System.AreaPath` automatically
+  inherit from each item's confirmed parent work item whenever `--assigned-to`,
+  `--iteration-path`, or `--area-path` is omitted (missing, blank, or inactive parent assignees
+  are omitted rather than sent; for cross-project parents, only `System.AssignedTo` inherits
+  while project-scoped area and iteration paths are skipped unless explicitly passed). Passing
+  `--assigned-to`, `--iteration-path`, or `--area-path` explicitly overrides the parent value on
+  creation and applies on update. On subsequent re-syncs with those flags omitted, existing work
+  items' assignee, sprint, and area path are never overwritten, and items created via default
+  inheritance with no content changes still report `unchanged`.
 - **Metadata write-back:** On live runs (unless `--no-write-metadata`), the utility atomically
   writes `ado_work_item_id`, `ado_url`, and `ado_parent_id` into each synced markdown file's YAML
   frontmatter (prepending clean frontmatter if absent; preserving UTF-8 BOM, CRLF/LF endings,
@@ -189,7 +200,8 @@ acceptance criteria, state, and tags reconciled as well. The default points fiel
 - `--discover` listed the expected unsynced groups and inferred `Bug` / `User Story` types with
   zero network calls.
 - The live `--dry-run` printed every confirmed parent ID, parent title, project, work item type,
-  and planned metadata write without modifying local files.
+  resolved assignee/sprint/area path for created items, and planned metadata write without
+  modifying local files.
 - Supplemental specs, paired backlog files (`<stem>.md` + `<stem>-plan.md`), and superseded
   `forge-*.md` briefs did not produce duplicate work items.
 - Live apply recorded `ado_work_item_id`, `ado_url`, and `ado_parent_id` in local YAML
