@@ -25,18 +25,31 @@ import sync_stories_to_ado as ado  # noqa: E402
 class FakeAdoClient:
     """In-memory Azure DevOps client for testing sync() reconciliation and guardrails."""
 
-    def __init__(self, project: str = "DemoProj", parents: dict[int, list[int]] | None = None) -> None:
+    def __init__(
+        self,
+        project: str = "DemoProj",
+        parents: dict[int, list[int]] | None = None,
+        parent_fields: dict[int, dict] | None = None,
+    ) -> None:
         self.project = project
         self.next_id = 5000
         self.items: dict[int, dict] = {}
         self.parents: dict[int, list[int]] = dict(parents or {4000: []})
         self.calls: list[tuple[str, object]] = []
+        self.get_calls: list[int] = []
+        extra_parent_fields = parent_fields or {}
         for pid in self.parents:
+            fields = {
+                "System.Title": f"Parent {pid}",
+                "System.TeamProject": project,
+                "System.WorkItemType": "Feature",
+                **extra_parent_fields.get(pid, {}),
+            }
             self.items.setdefault(
                 pid,
                 {
                     "id": pid,
-                    "fields": {"System.Title": f"Parent {pid}", "System.TeamProject": project, "System.WorkItemType": "Feature"},
+                    "fields": fields,
                     "relations": [],
                 },
             )
@@ -51,6 +64,7 @@ class FakeAdoClient:
         self.parents.setdefault(parent_id, []).append(item_id)
 
     def get_work_item(self, work_item_id: int, expand: str | None = None) -> dict:
+        self.get_calls.append(work_item_id)
         if work_item_id not in self.items:
             raise ado.AdoError(f"Work item {work_item_id} not found")
         item = dict(self.items[work_item_id])
@@ -115,6 +129,7 @@ def _make_args(**overrides) -> argparse.Namespace:
         "bypass_rules": False,
         "force": False,
         "dry_run": False,
+        "offline": False,
     }
     base.update(overrides)
     return argparse.Namespace(**base)
@@ -399,6 +414,916 @@ class SyncStoriesToAdoTests(unittest.TestCase):
             with self.assertRaises(ado.AdoError) as ctx:
                 ado.sync(client, [cross_story], args, [4000])
             self.assertIn("OtherProject", str(ctx.exception))
+
+    def test_extract_identity_value_and_parent_create_defaults(self) -> None:
+        self.assertIsNone(ado._extract_identity_value(None))
+        self.assertIsNone(ado._extract_identity_value(""))
+        self.assertIsNone(ado._extract_identity_value("   "))
+        self.assertIsNone(ado._extract_identity_value({}))
+        self.assertIsNone(ado._extract_identity_value({"id": "abc", "uniqueName": "   ", "displayName": None}))
+        self.assertIsNone(
+            ado._extract_identity_value(
+                {"uniqueName": "departed@example.com", "displayName": "Departed", "inactive": True}
+            )
+        )
+        self.assertEqual(
+            ado._extract_identity_value(
+                {"uniqueName": "active@example.com", "inactive": False}
+            ),
+            "active@example.com",
+        )
+        self.assertIsNone(ado._extract_identity_value(12345))
+        self.assertEqual(ado._extract_identity_value("  alice@example.com  "), "alice@example.com")
+        self.assertEqual(
+            ado._extract_identity_value(
+                {
+                    "uniqueName": "alice@example.com",
+                    "mailAddress": "alice.mail@example.com",
+                    "principalName": "alice.upn@example.com",
+                    "displayName": "Alice Smith",
+                }
+            ),
+            "alice@example.com",
+        )
+        self.assertEqual(
+            ado._extract_identity_value(
+                {
+                    "uniqueName": "  ",
+                    "mailAddress": "alice.mail@example.com",
+                    "principalName": "alice.upn@example.com",
+                    "displayName": "Alice Smith",
+                }
+            ),
+            "alice.mail@example.com",
+        )
+        self.assertEqual(
+            ado._extract_identity_value(
+                {
+                    "uniqueName": None,
+                    "principalName": "alice.upn@example.com",
+                    "displayName": "Alice Smith",
+                }
+            ),
+            "alice.upn@example.com",
+        )
+        self.assertEqual(
+            ado._extract_identity_value({"displayName": "  Alice Smith  "}),
+            "Alice Smith",
+        )
+
+        self.assertEqual(ado._parent_create_defaults(None), {})
+        self.assertEqual(ado._parent_create_defaults({"fields": None}), {})
+        self.assertEqual(
+            ado._parent_create_defaults(
+                {
+                    "fields": {
+                        ado.FIELD_AREA: "  DemoProj\\Core  ",
+                        ado.FIELD_ITERATION: "   ",
+                        ado.FIELD_ASSIGNED_TO: {"uniqueName": "lead@example.com", "displayName": "Team Lead"},
+                    }
+                }
+            ),
+            {
+                ado.FIELD_AREA: "DemoProj\\Core",
+                ado.FIELD_ASSIGNED_TO: "lead@example.com",
+            },
+        )
+
+    def test_create_inherits_parent_fields_single_and_multi_parent(self) -> None:
+        story_a = ado.Story(
+            epic=None,
+            number="story-a",
+            title="Feature A",
+            status="ready-for-dev",
+            story_statement="Implement A.",
+            context="",
+            acceptance_criteria="",
+            source="plan-a.md",
+            kind="standalone",
+            group="standalone",
+            points=1,
+        )
+        story_b = ado.Story(
+            epic=None,
+            number="story-b",
+            title="Bug B",
+            status="in-progress",
+            story_statement="Fix B.",
+            context="",
+            acceptance_criteria="",
+            source="bug-b.md",
+            kind="standalone",
+            record_type="bug",
+            group="standalone-bugs",
+            points=2,
+        )
+        client = FakeAdoClient(
+            project="DemoProj",
+            parents={4001: [], 4002: []},
+            parent_fields={
+                4001: {
+                    ado.FIELD_ASSIGNED_TO: {
+                        "uniqueName": "alice@example.com",
+                        "displayName": "Alice",
+                    },
+                    ado.FIELD_ITERATION: "DemoProj\\Sprint 10",
+                    ado.FIELD_AREA: "DemoProj\\Platform",
+                },
+                4002: {
+                    ado.FIELD_ASSIGNED_TO: "bob@example.com",
+                    ado.FIELD_ITERATION: "DemoProj\\Sprint 11",
+                    ado.FIELD_AREA: "DemoProj\\Reliability",
+                },
+            },
+        )
+
+        # Single-parent default create
+        buf_single = io.StringIO()
+        with redirect_stdout(buf_single):
+            rc = ado.sync(client, [story_a], _make_args(no_write_metadata=True), [4001])
+        self.assertEqual(rc, 0)
+        create_ops_a = {op["path"]: op["value"] for op in client.calls[0][1][1]}
+        self.assertEqual(create_ops_a["/fields/" + ado.FIELD_ASSIGNED_TO], "alice@example.com")
+        self.assertEqual(create_ops_a["/fields/" + ado.FIELD_ITERATION], "DemoProj\\Sprint 10")
+        self.assertEqual(create_ops_a["/fields/" + ado.FIELD_AREA], "DemoProj\\Platform")
+        out_single = buf_single.getvalue()
+        self.assertIn("assignee=alice@example.com (inherited)", out_single)
+        self.assertIn("iteration=DemoProj\\Sprint 10 (inherited)", out_single)
+        self.assertIn("area=DemoProj\\Platform (inherited)", out_single)
+
+        # Multi-parent create (--parent-map behavior: distinct parents per item)
+        client_multi = FakeAdoClient(
+            project="DemoProj",
+            parents={4001: [], 4002: []},
+            parent_fields={
+                4001: {
+                    ado.FIELD_ASSIGNED_TO: {"mailAddress": "alice@example.com"},
+                    ado.FIELD_ITERATION: "DemoProj\\Sprint 10",
+                    ado.FIELD_AREA: "DemoProj\\Platform",
+                },
+                4002: {
+                    ado.FIELD_ASSIGNED_TO: "bob@example.com",
+                    ado.FIELD_ITERATION: "DemoProj\\Sprint 11",
+                    ado.FIELD_AREA: "DemoProj\\Reliability",
+                },
+            },
+        )
+        with redirect_stdout(io.StringIO()):
+            rc = ado.sync(client_multi, [story_a, story_b], _make_args(no_write_metadata=True), [4001, 4002])
+        self.assertEqual(rc, 0)
+        creates = [payload[1] for kind, payload in client_multi.calls if kind == "create"]
+        self.assertEqual(len(creates), 2)
+        ops_first = {op["path"]: op["value"] for op in creates[0]}
+        ops_second = {op["path"]: op["value"] for op in creates[1]}
+        self.assertEqual(ops_first["/fields/" + ado.FIELD_ASSIGNED_TO], "alice@example.com")
+        self.assertEqual(ops_first["/fields/" + ado.FIELD_ITERATION], "DemoProj\\Sprint 10")
+        self.assertEqual(ops_first["/fields/" + ado.FIELD_AREA], "DemoProj\\Platform")
+        self.assertEqual(ops_second["/fields/" + ado.FIELD_ASSIGNED_TO], "bob@example.com")
+        self.assertEqual(ops_second["/fields/" + ado.FIELD_ITERATION], "DemoProj\\Sprint 11")
+        self.assertEqual(ops_second["/fields/" + ado.FIELD_AREA], "DemoProj\\Reliability")
+
+    def test_create_cli_overrides_partial_and_full(self) -> None:
+        parent_fields = {
+            4000: {
+                ado.FIELD_ASSIGNED_TO: {"uniqueName": "parent@example.com"},
+                ado.FIELD_ITERATION: "DemoProj\\ParentSprint",
+                ado.FIELD_AREA: "DemoProj\\ParentArea",
+            }
+        }
+        cases = [
+            (
+                {"assigned_to": "override@example.com"},
+                {
+                    ado.FIELD_ASSIGNED_TO: "override@example.com",
+                    ado.FIELD_ITERATION: "DemoProj\\ParentSprint",
+                    ado.FIELD_AREA: "DemoProj\\ParentArea",
+                },
+                "assignee=override@example.com (override), iteration=DemoProj\\ParentSprint (inherited), area=DemoProj\\ParentArea (inherited)",
+            ),
+            (
+                {"iteration_path": "DemoProj\\OnlySprint"},
+                {
+                    ado.FIELD_ASSIGNED_TO: "parent@example.com",
+                    ado.FIELD_ITERATION: "DemoProj\\OnlySprint",
+                    ado.FIELD_AREA: "DemoProj\\ParentArea",
+                },
+                "assignee=parent@example.com (inherited), iteration=DemoProj\\OnlySprint (override), area=DemoProj\\ParentArea (inherited)",
+            ),
+            (
+                {"area_path": "DemoProj\\OnlyArea"},
+                {
+                    ado.FIELD_ASSIGNED_TO: "parent@example.com",
+                    ado.FIELD_ITERATION: "DemoProj\\ParentSprint",
+                    ado.FIELD_AREA: "DemoProj\\OnlyArea",
+                },
+                "assignee=parent@example.com (inherited), iteration=DemoProj\\ParentSprint (inherited), area=DemoProj\\OnlyArea (override)",
+            ),
+            (
+                {"assigned_to": "override@example.com", "area_path": "DemoProj\\CustomArea"},
+                {
+                    ado.FIELD_ASSIGNED_TO: "override@example.com",
+                    ado.FIELD_ITERATION: "DemoProj\\ParentSprint",
+                    ado.FIELD_AREA: "DemoProj\\CustomArea",
+                },
+                "assignee=override@example.com (override), iteration=DemoProj\\ParentSprint (inherited), area=DemoProj\\CustomArea (override)",
+            ),
+            (
+                {
+                    "assigned_to": "override@example.com",
+                    "iteration_path": "DemoProj\\CustomSprint",
+                    "area_path": "DemoProj\\CustomArea",
+                },
+                {
+                    ado.FIELD_ASSIGNED_TO: "override@example.com",
+                    ado.FIELD_ITERATION: "DemoProj\\CustomSprint",
+                    ado.FIELD_AREA: "DemoProj\\CustomArea",
+                },
+                "assignee=override@example.com (override), iteration=DemoProj\\CustomSprint (override), area=DemoProj\\CustomArea (override)",
+            ),
+            (
+                {
+                    "assigned_to": "   ",
+                    "iteration_path": "  ",
+                    "area_path": "\t",
+                },
+                {
+                    ado.FIELD_ASSIGNED_TO: "parent@example.com",
+                    ado.FIELD_ITERATION: "DemoProj\\ParentSprint",
+                    ado.FIELD_AREA: "DemoProj\\ParentArea",
+                },
+                "assignee=parent@example.com (inherited), iteration=DemoProj\\ParentSprint (inherited), area=DemoProj\\ParentArea (inherited)",
+            ),
+        ]
+        for idx, (flag_overrides, expected, expected_summary) in enumerate(cases):
+            story = ado.Story(
+                epic=None,
+                number=f"ovr-{idx}",
+                title=f"Override {idx}",
+                status="ready-for-dev",
+                story_statement="Body",
+                context="",
+                acceptance_criteria="",
+                source=f"ovr-{idx}.md",
+                kind="standalone",
+                group="standalone",
+            )
+            client = FakeAdoClient(project="DemoProj", parents={4000: []}, parent_fields=parent_fields)
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = ado.sync(client, [story], _make_args(no_write_metadata=True, **flag_overrides), [4000])
+            self.assertEqual(rc, 0)
+            ops = {op["path"]: op["value"] for op in client.calls[0][1][1]}
+            for field_name, exp_value in expected.items():
+                self.assertEqual(ops.get("/fields/" + field_name), exp_value, msg=f"case {idx} field {field_name}")
+            self.assertIn(expected_summary, buf.getvalue(), msg=f"case {idx} summary")
+
+        # Direct helper test: whitespace-only desired_fields do not mask inheritance or mislabel summary
+        resolved = ado._resolve_create_fields(
+            {ado.FIELD_ASSIGNED_TO: "   ", ado.FIELD_AREA: "  DemoProj\\Trimmed  "},
+            {ado.FIELD_ASSIGNED_TO: "parent@example.com", ado.FIELD_ITERATION: "DemoProj\\ParentSprint"},
+        )
+        self.assertEqual(resolved[ado.FIELD_ASSIGNED_TO], "parent@example.com")
+        self.assertEqual(resolved[ado.FIELD_AREA], "DemoProj\\Trimmed")
+        self.assertEqual(resolved[ado.FIELD_ITERATION], "DemoProj\\ParentSprint")
+        summary = ado._format_create_fields_summary(
+            resolved,
+            {ado.FIELD_ASSIGNED_TO: "   ", ado.FIELD_AREA: "  DemoProj\\Trimmed  "},
+        )
+        self.assertEqual(
+            summary,
+            "assignee=parent@example.com (inherited), iteration=DemoProj\\ParentSprint (inherited), area=DemoProj\\Trimmed (override)",
+        )
+
+    def test_create_omits_unset_and_blank_parent_fields(self) -> None:
+        story_partial = ado.Story(
+            epic=None,
+            number="partial-1",
+            title="Partial Parent",
+            status="ready-for-dev",
+            story_statement="Body",
+            context="",
+            acceptance_criteria="",
+            source="partial-1.md",
+            kind="standalone",
+            group="standalone",
+        )
+        story_empty = ado.Story(
+            epic=None,
+            number="empty-2",
+            title="Empty Parent",
+            status="ready-for-dev",
+            story_statement="Body",
+            context="",
+            acceptance_criteria="",
+            source="empty-2.md",
+            kind="standalone",
+            group="standalone",
+        )
+        client = FakeAdoClient(
+            project="DemoProj",
+            parents={4010: [], 4011: []},
+            parent_fields={
+                4010: {
+                    ado.FIELD_ASSIGNED_TO: None,
+                    ado.FIELD_ITERATION: "   ",
+                    ado.FIELD_AREA: "DemoProj\\ValidArea",
+                },
+                4011: {
+                    ado.FIELD_ASSIGNED_TO: {},
+                    ado.FIELD_ITERATION: "",
+                },
+            },
+        )
+        with redirect_stdout(io.StringIO()):
+            rc = ado.sync(client, [story_partial, story_empty], _make_args(no_write_metadata=True), [4010, 4011])
+        self.assertEqual(rc, 0)
+        creates = [payload[1] for kind, payload in client.calls if kind == "create"]
+        ops_partial = {op["path"]: op["value"] for op in creates[0]}
+        self.assertNotIn("/fields/" + ado.FIELD_ASSIGNED_TO, ops_partial)
+        self.assertNotIn("/fields/" + ado.FIELD_ITERATION, ops_partial)
+        self.assertEqual(ops_partial["/fields/" + ado.FIELD_AREA], "DemoProj\\ValidArea")
+
+        ops_empty = {op["path"]: op["value"] for op in creates[1]}
+        self.assertNotIn("/fields/" + ado.FIELD_ASSIGNED_TO, ops_empty)
+        self.assertNotIn("/fields/" + ado.FIELD_ITERATION, ops_empty)
+        self.assertNotIn("/fields/" + ado.FIELD_AREA, ops_empty)
+
+    def test_live_dry_run_preview_via_sync_and_main(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = root / "_bmad-output"
+            init_dir = store / "initiative-demo"
+            init_dir.mkdir(parents=True)
+            plan_a = init_dir / "plan-alpha.md"
+            plan_b = init_dir / "plan-bug-beta.md"
+            plan_a_orig = "---\ntitle: Alpha Feature\ntype: feature\nstatus: ready-for-dev\n---\n## Intent\nAlpha.\n"
+            plan_b_orig = "---\ntitle: Beta Bug\ntype: bug\nstatus: ready-for-dev\n---\n## Intent\nBeta.\n"
+            plan_a.write_text(plan_a_orig, encoding="utf-8")
+            plan_b.write_text(plan_b_orig, encoding="utf-8")
+
+            fake_client = FakeAdoClient(
+                project="DemoProj",
+                parents={4001: [], 4002: []},
+                parent_fields={
+                    4001: {
+                        ado.FIELD_ASSIGNED_TO: {"uniqueName": "alice@example.com"},
+                        ado.FIELD_ITERATION: "DemoProj\\Sprint 1",
+                        ado.FIELD_AREA: "DemoProj\\Core",
+                    },
+                    4002: {
+                        ado.FIELD_ASSIGNED_TO: {"displayName": "Bob Dev"},
+                        ado.FIELD_ITERATION: "DemoProj\\Sprint 2",
+                        ado.FIELD_AREA: "DemoProj\\QA",
+                    },
+                },
+            )
+
+            # 1. Via main() with live --dry-run, --parent-map, and one CLI override (--area-path)
+            buf = io.StringIO()
+            with (
+                mock.patch.object(ado, "resolve_auth", return_value=("Bearer tok", "Entra")),
+                mock.patch.object(ado, "AdoClient", return_value=fake_client),
+                mock.patch.object(ado, "detect_ado_from_git", return_value=(None, None)),
+                redirect_stdout(buf),
+            ):
+                rc = ado.main(
+                    [
+                        "--project-root",
+                        str(root),
+                        "--store",
+                        str(store),
+                        "--org-url",
+                        "https://dev.azure.com/Org",
+                        "--project",
+                        "DemoProj",
+                        "--parent-map",
+                        "standalone=4001,standalone-bugs=4002",
+                        "--area-path",
+                        "DemoProj\\OverrideArea",
+                        "--dry-run",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            out = buf.getvalue()
+            # Prefetched each parent exactly once (no duplicate get_work_item calls in sync())
+            self.assertEqual(fake_client.get_calls, [4001, 4002])
+            self.assertEqual(fake_client.calls, [])
+            # Summary banner reflects default inheritance for omitted fields and override for supplied field
+            self.assertIn("Iteration : (inherit from parent on create; unchanged on update)", out)
+            self.assertIn("Area      : DemoProj\\OverrideArea", out)
+            self.assertIn("Assignee  : (inherit from parent on create; unchanged on update)", out)
+            # Per-item preview displays resolved inherited and overridden values
+            self.assertIn("assignee=alice@example.com (inherited)", out)
+            self.assertIn("iteration=DemoProj\\Sprint 1 (inherited)", out)
+            self.assertIn("area=DemoProj\\OverrideArea (override)", out)
+            self.assertIn("assignee=Bob Dev (inherited)", out)
+            self.assertIn("iteration=DemoProj\\Sprint 2 (inherited)", out)
+            # Neither local files nor ADO were modified
+            self.assertEqual(plan_a.read_text(encoding="utf-8"), plan_a_orig)
+            self.assertEqual(plan_b.read_text(encoding="utf-8"), plan_b_orig)
+
+            # 2. Direct sync() dry-run preview without prefetched_parents
+            story_direct = ado.Story(
+                epic=None,
+                number="direct-1",
+                title="Direct Preview",
+                status="ready-for-dev",
+                story_statement="Body",
+                context="",
+                acceptance_criteria="",
+                source="direct.md",
+                kind="standalone",
+                group="standalone",
+            )
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                rc2 = ado.sync(fake_client, [story_direct], _make_args(dry_run=True), [4001])
+            self.assertEqual(rc2, 0)
+            self.assertEqual(fake_client.calls, [])
+            out2 = buf2.getvalue()
+            self.assertIn("assignee=alice@example.com (inherited)", out2)
+            self.assertIn("iteration=DemoProj\\Sprint 1 (inherited)", out2)
+            self.assertIn("area=DemoProj\\Core (inherited)", out2)
+
+    def test_resync_idempotence_non_destructive_updates_and_explicit_override_update(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rec_path = Path(tmp) / "plan-idem.md"
+            rec_path.write_text("---\ntitle: Idempotent Story\nstatus: ready-for-dev\n---\n# Story\n", encoding="utf-8")
+            story = ado.Story(
+                epic=None,
+                number="idem-1",
+                title="Idempotent Story",
+                status="ready-for-dev",
+                story_statement="Initial statement.",
+                context="",
+                acceptance_criteria="",
+                source="plan-idem.md",
+                kind="standalone",
+                group="standalone",
+                record_path=rec_path,
+                points=1,
+            )
+            client = FakeAdoClient(
+                project="DemoProj",
+                parents={4000: []},
+                parent_fields={
+                    4000: {
+                        ado.FIELD_ASSIGNED_TO: {"uniqueName": "parent-initial@example.com"},
+                        ado.FIELD_ITERATION: "DemoProj\\Sprint 1",
+                        ado.FIELD_AREA: "DemoProj\\AreaA",
+                    }
+                },
+            )
+            args = _make_args()
+
+            # 1. Create with inherited parent defaults
+            with mock.patch.object(ado, "REPO_ROOT", Path(tmp)), redirect_stdout(io.StringIO()):
+                self.assertEqual(ado.sync(client, [story], args, [4000]), 0)
+            self.assertEqual(client.items[5000]["fields"][ado.FIELD_ASSIGNED_TO], "parent-initial@example.com")
+            self.assertEqual(client.items[5000]["fields"][ado.FIELD_ITERATION], "DemoProj\\Sprint 1")
+            self.assertEqual(client.items[5000]["fields"][ado.FIELD_AREA], "DemoProj\\AreaA")
+            # Register created child under parent 4000 for subsequent discovery
+            client.parents[4000].append(5000)
+
+            # 2. Mutate BOTH child and parent fields in ADO; re-sync with omitted flags must report unchanged
+            client.items[5000]["fields"][ado.FIELD_ASSIGNED_TO] = {"uniqueName": "child-manual@example.com"}
+            client.items[5000]["fields"][ado.FIELD_ITERATION] = "DemoProj\\Sprint 99"
+            client.items[5000]["fields"][ado.FIELD_AREA] = "DemoProj\\ManualArea"
+            client.items[4000]["fields"][ado.FIELD_ASSIGNED_TO] = {"uniqueName": "parent-moved@example.com"}
+            client.items[4000]["fields"][ado.FIELD_ITERATION] = "DemoProj\\Sprint 2"
+            client.items[4000]["fields"][ado.FIELD_AREA] = "DemoProj\\AreaB"
+
+            client.calls.clear()
+            buf_unchanged = io.StringIO()
+            with mock.patch.object(ado, "REPO_ROOT", Path(tmp)), redirect_stdout(buf_unchanged):
+                self.assertEqual(ado.sync(client, [story], args, [4000]), 0)
+            self.assertEqual(client.calls, [])
+            self.assertIn("unchanged #5000", buf_unchanged.getvalue())
+
+            # 3. Content edit with omitted CLI flags must NOT overwrite assignee, sprint, or area path
+            story.story_statement = "Edited statement."
+            client.calls.clear()
+            with mock.patch.object(ado, "REPO_ROOT", Path(tmp)), redirect_stdout(io.StringIO()):
+                self.assertEqual(ado.sync(client, [story], args, [4000]), 0)
+            self.assertEqual(len(client.calls), 1)
+            self.assertEqual(client.calls[0][0], "update")
+            patched_paths = {op["path"] for op in client.calls[0][1][1]}
+            self.assertNotIn("/fields/" + ado.FIELD_ASSIGNED_TO, patched_paths)
+            self.assertNotIn("/fields/" + ado.FIELD_ITERATION, patched_paths)
+            self.assertNotIn("/fields/" + ado.FIELD_AREA, patched_paths)
+            self.assertEqual(
+                client.items[5000]["fields"][ado.FIELD_ASSIGNED_TO], {"uniqueName": "child-manual@example.com"}
+            )
+            self.assertEqual(client.items[5000]["fields"][ado.FIELD_ITERATION], "DemoProj\\Sprint 99")
+            self.assertEqual(client.items[5000]["fields"][ado.FIELD_AREA], "DemoProj\\ManualArea")
+
+            # 4. --force with omitted CLI flags triggers an actual update while leaving assignee/sprint/area untouched
+            client.items[5000]["fields"][ado.FIELD_TITLE] = "Manually Drifted Title"
+            client.calls.clear()
+            with mock.patch.object(ado, "REPO_ROOT", Path(tmp)), redirect_stdout(io.StringIO()):
+                self.assertEqual(ado.sync(client, [story], _make_args(force=True), [4000]), 0)
+            update_calls = [payload for kind, payload in client.calls if kind == "update"]
+            self.assertEqual(len(update_calls), 1)
+            force_paths = {op["path"] for op in update_calls[0][1]}
+            self.assertIn("/fields/" + ado.FIELD_TITLE, force_paths)
+            self.assertNotIn("/fields/" + ado.FIELD_ASSIGNED_TO, force_paths)
+            self.assertNotIn("/fields/" + ado.FIELD_ITERATION, force_paths)
+            self.assertNotIn("/fields/" + ado.FIELD_AREA, force_paths)
+
+            # 5. Explicit CLI flags on existing item still update those fields
+            client.calls.clear()
+            explicit_args = _make_args(
+                assigned_to="explicit@example.com",
+                iteration_path="DemoProj\\Sprint 50",
+                area_path="DemoProj\\ExplicitArea",
+            )
+            with mock.patch.object(ado, "REPO_ROOT", Path(tmp)), redirect_stdout(io.StringIO()):
+                self.assertEqual(ado.sync(client, [story], explicit_args, [4000]), 0)
+            self.assertEqual(len(client.calls), 1)
+            explicit_ops = {op["path"]: op["value"] for op in client.calls[0][1][1]}
+            self.assertEqual(explicit_ops["/fields/" + ado.FIELD_ASSIGNED_TO], "explicit@example.com")
+            self.assertEqual(explicit_ops["/fields/" + ado.FIELD_ITERATION], "DemoProj\\Sprint 50")
+            self.assertEqual(explicit_ops["/fields/" + ado.FIELD_AREA], "DemoProj\\ExplicitArea")
+
+            # 6. Backwards compatibility: prefetched_children without prefetched_parents makes zero extra get_work_item calls
+            client.get_calls.clear()
+            client.calls.clear()
+            new_story = ado.Story(
+                epic=None,
+                number="compat-2",
+                title="Compat Story",
+                status="ready-for-dev",
+                story_statement="Body",
+                context="",
+                acceptance_criteria="",
+                source="compat.md",
+                kind="standalone",
+                group="standalone",
+            )
+            with redirect_stdout(io.StringIO()):
+                rc = ado.sync(
+                    client,
+                    [new_story],
+                    _make_args(no_write_metadata=True),
+                    [4000],
+                    prefetched_children={4000: []},
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(client.get_calls, [])
+            compat_ops = {op["path"] for op in client.calls[0][1][1]}
+            self.assertNotIn("/fields/" + ado.FIELD_ASSIGNED_TO, compat_ops)
+            self.assertNotIn("/fields/" + ado.FIELD_ITERATION, compat_ops)
+            self.assertNotIn("/fields/" + ado.FIELD_AREA, compat_ops)
+
+    def test_offline_dry_run_and_cli_help_documentation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = root / "_bmad-output"
+            init_dir = store / "initiative-sample"
+            init_dir.mkdir(parents=True)
+            plan = init_dir / "plan-sample.md"
+            orig = "---\ntitle: Sample Item\nstatus: ready-for-dev\n---\n## Intent\nSample.\n"
+            plan.write_text(orig, encoding="utf-8")
+
+            buf = io.StringIO()
+            with (
+                mock.patch.object(ado, "detect_ado_from_git", return_value=(None, None)),
+                redirect_stdout(buf),
+            ):
+                rc = ado.main(
+                    [
+                        "--project-root",
+                        str(root),
+                        "--store",
+                        str(store),
+                        "--parent-id",
+                        "4000",
+                        "--dry-run",
+                        "--offline",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            out = buf.getvalue()
+            self.assertIn("Iteration : (parent unknown; offline)", out)
+            self.assertIn("Area      : (parent unknown; offline)", out)
+            self.assertIn("Assignee  : (parent unknown; offline)", out)
+            self.assertIn("[dry-run] CREATE", out)
+            self.assertIn(
+                "assignee=(parent unknown; offline), iteration=(parent unknown; offline), area=(parent unknown; offline)",
+                out,
+            )
+            self.assertEqual(plan.read_text(encoding="utf-8"), orig)
+
+            # Mixed --dry-run --offline + explicit CLI override
+            buf_mixed = io.StringIO()
+            with (
+                mock.patch.object(ado, "detect_ado_from_git", return_value=(None, None)),
+                redirect_stdout(buf_mixed),
+            ):
+                rc_mixed = ado.main(
+                    [
+                        "--project-root",
+                        str(root),
+                        "--store",
+                        str(store),
+                        "--parent-id",
+                        "4000",
+                        "--area-path",
+                        "DemoProj\\ExplicitArea",
+                        "--dry-run",
+                        "--offline",
+                    ]
+                )
+            self.assertEqual(rc_mixed, 0)
+            out_mixed = buf_mixed.getvalue()
+            self.assertIn("Area      : DemoProj\\ExplicitArea", out_mixed)
+            self.assertIn(
+                "assignee=(parent unknown; offline), iteration=(parent unknown; offline), area=DemoProj\\ExplicitArea (override)",
+                out_mixed,
+            )
+
+        parser = ado.build_parser()
+        actions_by_flag = {opt: action for action in parser._actions for opt in action.option_strings}
+        for flag in ("--area-path", "--iteration-path", "--assigned-to"):
+            self.assertIn(flag, actions_by_flag)
+            help_desc = (actions_by_flag[flag].help or "").lower()
+            self.assertIn("inherit", help_desc, msg=flag)
+            self.assertIn("override", help_desc, msg=flag)
+        for flag in ("--area-path", "--iteration-path"):
+            self.assertIn("same project", (actions_by_flag[flag].help or "").lower(), msg=flag)
+
+    def test_cross_project_parent_skips_area_and_iteration_but_inherits_assignee(self) -> None:
+        cross_parent = {
+            "fields": {
+                "System.TeamProject": "OtherProj",
+                ado.FIELD_AREA: "OtherProj\\Platform",
+                ado.FIELD_ITERATION: "OtherProj\\Sprint 7",
+                ado.FIELD_ASSIGNED_TO: {"uniqueName": "lead@example.com"},
+            }
+        }
+        # Same project (case-insensitive) inherits all three
+        self.assertEqual(
+            ado._parent_create_defaults(cross_parent, target_project="otherproj"),
+            {
+                ado.FIELD_AREA: "OtherProj\\Platform",
+                ado.FIELD_ITERATION: "OtherProj\\Sprint 7",
+                ado.FIELD_ASSIGNED_TO: "lead@example.com",
+            },
+        )
+        # Different project skips area and iteration, still inherits assignee
+        self.assertEqual(
+            ado._parent_create_defaults(cross_parent, target_project="DemoProj"),
+            {ado.FIELD_ASSIGNED_TO: "lead@example.com"},
+        )
+        # Missing System.TeamProject still blocks foreign root path segments against target_project
+        no_team_project_parent = {
+            "fields": {
+                ado.FIELD_AREA: "OtherProj\\Platform",
+                ado.FIELD_ITERATION: "OtherProj\\Sprint 7",
+                ado.FIELD_ASSIGNED_TO: {"uniqueName": "lead@example.com"},
+            }
+        }
+        defaults_no_tp, skipped_no_tp = ado._inspect_parent_create_defaults(
+            no_team_project_parent, target_project="DemoProj"
+        )
+        self.assertEqual(defaults_no_tp, {ado.FIELD_ASSIGNED_TO: "lead@example.com"})
+        self.assertEqual(skipped_no_tp, {ado.FIELD_AREA, ado.FIELD_ITERATION})
+
+        story_default = ado.Story(
+            epic=None,
+            number="xproj-1",
+            title="Cross Project Default",
+            status="ready-for-dev",
+            story_statement="Body",
+            context="",
+            acceptance_criteria="",
+            source="xproj-1.md",
+            kind="standalone",
+            group="standalone",
+        )
+        story_explicit = ado.Story(
+            epic=None,
+            number="xproj-2",
+            title="Cross Project Explicit",
+            status="ready-for-dev",
+            story_statement="Body",
+            context="",
+            acceptance_criteria="",
+            source="xproj-2.md",
+            kind="standalone",
+            group="standalone",
+        )
+        client = FakeAdoClient(
+            project="DemoProj",
+            parents={4050: []},
+            parent_fields={
+                4050: {
+                    "System.TeamProject": "OtherProj",
+                    ado.FIELD_AREA: "OtherProj\\Platform",
+                    ado.FIELD_ITERATION: "OtherProj\\Sprint 7",
+                    ado.FIELD_ASSIGNED_TO: {"uniqueName": "lead@example.com"},
+                }
+            },
+        )
+
+        # Omitted CLI flags (and empty args.project falling back to client.project):
+        # inherits assignee only, skips cross-project area & iteration with distinct preview label
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = ado.sync(client, [story_default], _make_args(project="", no_write_metadata=True), [4050])
+        self.assertEqual(rc, 0)
+        ops_default = {op["path"]: op["value"] for op in client.calls[0][1][1]}
+        self.assertEqual(ops_default["/fields/" + ado.FIELD_ASSIGNED_TO], "lead@example.com")
+        self.assertNotIn("/fields/" + ado.FIELD_AREA, ops_default)
+        self.assertNotIn("/fields/" + ado.FIELD_ITERATION, ops_default)
+        self.assertIn(
+            "assignee=lead@example.com (inherited), iteration=(skipped; cross-project parent), area=(skipped; cross-project parent)",
+            buf.getvalue(),
+        )
+
+        # Explicit CLI --area-path and --iteration-path still work alongside inherited assignee
+        client.calls.clear()
+        with redirect_stdout(io.StringIO()):
+            rc2 = ado.sync(
+                client,
+                [story_explicit],
+                _make_args(
+                    no_write_metadata=True,
+                    area_path="DemoProj\\LocalArea",
+                    iteration_path="DemoProj\\Sprint 1",
+                ),
+                [4050],
+            )
+        self.assertEqual(rc2, 0)
+        ops_explicit = {op["path"]: op["value"] for op in client.calls[0][1][1]}
+        self.assertEqual(ops_explicit["/fields/" + ado.FIELD_ASSIGNED_TO], "lead@example.com")
+        self.assertEqual(ops_explicit["/fields/" + ado.FIELD_AREA], "DemoProj\\LocalArea")
+        self.assertEqual(ops_explicit["/fields/" + ado.FIELD_ITERATION], "DemoProj\\Sprint 1")
+
+    def test_main_live_create_resync_points_only_banner_and_null_parent_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = root / "_bmad-output"
+            init_dir = store / "initiative-live"
+            init_dir.mkdir(parents=True)
+            plan = init_dir / "plan-live.md"
+            plan.write_text(
+                "---\ntitle: Live End-to-End\ntype: feature\nstatus: ready-for-dev\n---\n## Intent\nLive flow.\n",
+                encoding="utf-8",
+            )
+
+            fake_client = FakeAdoClient(
+                project="DemoProj",
+                parents={4001: []},
+                parent_fields={
+                    4001: {
+                        ado.FIELD_ASSIGNED_TO: {"uniqueName": "alice@example.com"},
+                        ado.FIELD_ITERATION: "DemoProj\\Sprint 5",
+                        ado.FIELD_AREA: "DemoProj\\Backend",
+                    }
+                },
+            )
+
+            # 1. Live apply via main(): prefetches parent once, creates with inherited fields, writes frontmatter
+            buf_create = io.StringIO()
+            with (
+                mock.patch.object(ado, "REPO_ROOT", root),
+                mock.patch.object(ado, "resolve_auth", return_value=("Bearer tok", "Entra")),
+                mock.patch.object(ado, "AdoClient", return_value=fake_client),
+                mock.patch.object(ado, "detect_ado_from_git", return_value=(None, None)),
+                redirect_stdout(buf_create),
+            ):
+                rc1 = ado.main(
+                    [
+                        "--project-root",
+                        str(root),
+                        "--store",
+                        str(store),
+                        "--org-url",
+                        "https://dev.azure.com/Org",
+                        "--project",
+                        "DemoProj",
+                        "--parent-id",
+                        "4001",
+                        "--points-default",
+                        "1",
+                    ]
+                )
+            self.assertEqual(rc1, 0)
+            self.assertEqual(fake_client.get_calls, [4001])
+            self.assertEqual(fake_client.items[5000]["fields"][ado.FIELD_ASSIGNED_TO], "alice@example.com")
+            self.assertEqual(fake_client.items[5000]["fields"][ado.FIELD_ITERATION], "DemoProj\\Sprint 5")
+            self.assertEqual(fake_client.items[5000]["fields"][ado.FIELD_AREA], "DemoProj\\Backend")
+            self.assertIn("CREATED #5000", buf_create.getvalue())
+            self.assertIn(
+                "assignee=alice@example.com (inherited), iteration=DemoProj\\Sprint 5 (inherited), area=DemoProj\\Backend (inherited)",
+                buf_create.getvalue(),
+            )
+            wid, _, pid = ado._read_ado_frontmatter(plan.read_text(encoding="utf-8"))
+            self.assertEqual((wid, pid), (5000, 4001))
+
+            # 2. Second live run via main() with --include-synced reports unchanged with zero API writes
+            fake_client.parents[4001].append(5000)
+            fake_client.calls.clear()
+            buf_resync = io.StringIO()
+            with (
+                mock.patch.object(ado, "REPO_ROOT", root),
+                mock.patch.object(ado, "resolve_auth", return_value=("Bearer tok", "Entra")),
+                mock.patch.object(ado, "AdoClient", return_value=fake_client),
+                mock.patch.object(ado, "detect_ado_from_git", return_value=(None, None)),
+                redirect_stdout(buf_resync),
+            ):
+                rc2 = ado.main(
+                    [
+                        "--project-root",
+                        str(root),
+                        "--store",
+                        str(store),
+                        "--org-url",
+                        "https://dev.azure.com/Org",
+                        "--project",
+                        "DemoProj",
+                        "--parent-id",
+                        "4001",
+                        "--points-default",
+                        "1",
+                        "--include-synced",
+                    ]
+                )
+            self.assertEqual(rc2, 0)
+            self.assertEqual(fake_client.calls, [])
+            self.assertIn("unchanged #5000", buf_resync.getvalue())
+
+            # 3. --points-only --dry-run via main() shows (unchanged) even if field flags are passed
+            buf_pts = io.StringIO()
+            with (
+                mock.patch.object(ado, "REPO_ROOT", root),
+                mock.patch.object(ado, "resolve_auth", return_value=("Bearer tok", "Entra")),
+                mock.patch.object(ado, "AdoClient", return_value=fake_client),
+                mock.patch.object(ado, "detect_ado_from_git", return_value=(None, None)),
+                redirect_stdout(buf_pts),
+            ):
+                rc3 = ado.main(
+                    [
+                        "--project-root",
+                        str(root),
+                        "--store",
+                        str(store),
+                        "--org-url",
+                        "https://dev.azure.com/Org",
+                        "--project",
+                        "DemoProj",
+                        "--parent-id",
+                        "4001",
+                        "--points-default",
+                        "2",
+                        "--area-path",
+                        "DemoProj\\IgnoredInPointsOnly",
+                        "--include-synced",
+                        "--points-only",
+                        "--dry-run",
+                    ]
+                )
+            self.assertEqual(rc3, 0)
+            out_pts = buf_pts.getvalue()
+            self.assertIn("Iteration : (unchanged)", out_pts)
+            self.assertIn("Area      : (unchanged)", out_pts)
+            self.assertIn("Assignee  : (unchanged)", out_pts)
+            self.assertIn("[dry-run] UPDATE #5000", out_pts)
+
+            # 4. Parent with fields=None does not raise AttributeError in main()
+            null_client = FakeAdoClient(project="DemoProj", parents={4099: []})
+            null_client.items[4099] = {"id": 4099, "fields": None, "relations": []}
+            plan_new = init_dir / "plan-null-parent.md"
+            plan_new.write_text(
+                "---\ntitle: Null Parent Fields\nstatus: ready-for-dev\n---\n## Intent\nNull.\n",
+                encoding="utf-8",
+            )
+            with (
+                mock.patch.object(ado, "REPO_ROOT", root),
+                mock.patch.object(ado, "resolve_auth", return_value=("Bearer tok", "Entra")),
+                mock.patch.object(ado, "AdoClient", return_value=null_client),
+                mock.patch.object(ado, "detect_ado_from_git", return_value=(None, None)),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc4 = ado.main(
+                    [
+                        "--project-root",
+                        str(root),
+                        "--store",
+                        str(store),
+                        "--org-url",
+                        "https://dev.azure.com/Org",
+                        "--project",
+                        "DemoProj",
+                        "--file",
+                        str(plan_new),
+                        "--parent-id",
+                        "4099",
+                        "--dry-run",
+                    ]
+                )
+            self.assertEqual(rc4, 0)
 
 
 if __name__ == "__main__":
