@@ -185,6 +185,28 @@ def cmd_check(repo_root: Path | None = None) -> int:
             )
         if "bmad-setup.cmd" in cmd_text.lower():
             errors.append("bootstrap/bmad-sync.cmd contains stale reference to bmad-setup.cmd")
+        cmd_unwrapped = re.sub(r"\^\r*\n", "", cmd_text)
+        sfx_invocations = re.findall(
+            r'(?im)^\s*@?(?:call\s+)?("[^"\r\n]*(?:PORTABLE_GIT_SFX|\.7z\.exe)[^"\r\n]*"|\S*(?:PORTABLE_GIT_SFX|\.7z\.exe)\S*)([^\r\n]*)$',
+            cmd_unwrapped,
+        )
+        allowed_sfx_args_re = re.compile(
+            r'^(?:-y\s+(?:"-o%PORTABLE_GIT_DIR%"|-o"%PORTABLE_GIT_DIR%")|(?:"-o%PORTABLE_GIT_DIR%"|-o"%PORTABLE_GIT_DIR%")\s+-y)$',
+            re.IGNORECASE,
+        )
+        if not sfx_invocations:
+            errors.append(
+                "bootstrap/bmad-sync.cmd is missing a PortableGit SFX extraction invocation"
+            )
+        else:
+            for _exe, raw_args in sfx_invocations:
+                args_str = raw_args.strip()
+                if not allowed_sfx_args_re.match(args_str):
+                    errors.append(
+                        "bootstrap/bmad-sync.cmd PortableGit SFX invocation must use only supported 7zS.sfx "
+                        'literal switches (-y and "-o%PORTABLE_GIT_DIR%"), avoiding unsupported 7zSD switches '
+                        f"(-gm*, /gm*, -InstallPath) or variable-expanded switch lists (got: {args_str!r})"
+                    )
         if manifest:
             tc = manifest.get("toolchain", {}) if isinstance(manifest.get("toolchain"), dict) else {}
             repo_cfg = manifest.get("repo", {}) if isinstance(manifest.get("repo"), dict) else {}

@@ -21,7 +21,7 @@ This repository dogfoods its own BMad installation in **`local` mode** with `--l
 
 - **Zero-admin Windows bootstrapper (`bootstrap/bmad-sync.cmd`):**
   - Must require no admin rights, no pre-installed Node.js, no pre-installed Python, and no pre-installed Git.
-  - Bootstraps pinned `uv` via built-in `curl.exe` + `tar.exe` and pinned PortableGit via `curl.exe` + `-y -gm2 -o"..."`, adding both to User `PATH` via PowerShell .NET API (never `setx`).
+  - Bootstraps pinned `uv` via built-in `curl.exe` + `tar.exe` and pinned PortableGit via `curl.exe` + `-y "-o..."`, adding both to User `PATH` via PowerShell .NET API (never `setx`).
   - **Never name a batch variable `GIT_DIR`, `GIT_WORK_TREE`, or other Git-reserved env vars** (they leak into child `git` processes).
   - Keep tool pins and upstream URL in `bootstrap/bmad-sync.cmd` synchronized with `manifest.toml` (`installer/maintain.py check` enforces this).
 - **Zero-dependency Python installer (`installer/install.py`):**
@@ -33,9 +33,11 @@ This repository dogfoods its own BMad installation in **`local` mode** with `--l
 - **Custom skills (`custom-skills/`):**
   - Keep custom skills 100% project-agnostic (no hardcoded organization names, project names, credentials, or personal emails).
   - Bundle skill scripts inside `custom-skills/<skill>/scripts/` and resolve project roots dynamically.
-- **Git safety & commit hygiene:**
+- **Git workflow, two repositories, & commit hygiene:**
+  - **Two separate Git histories:** The root repository tracks only canonical public template files (`.agents/`, `_bmad/`, `_bmad-output/`, and `.claude` are excluded via `.git/info/exclude`). When `_bmad-output/.git` exists, `_bmad-output/` is its own nested Git repository with a separate history for BMad specs, tickets, plans, and reviews — commit BMad artifacts there with `git -C _bmad-output ...` instead of the root repository, and never force-add `_bmad-output/` to the root repository.
+  - **Pull requests & CodeRabbit review:** After creating a pull request on this repository, manually trigger a CodeRabbit review by posting a PR comment containing `@coderabbitai review` (for example, `gh pr comment <number> --body "@coderabbitai review"`). After pushing fixes for issues CodeRabbit reported, reply to each addressed CodeRabbit review thread referencing the fix commit and summarizing what changed (for example, `gh api repos/ValtorX/bmad-template/pulls/<number>/comments/<comment_id>/replies -f body="..."`).
   - Never run destructive git commands (`git clean`, `git reset --hard`, `git checkout .`) that destroy uncommitted work; use `git stash` instead.
-  - Never run `git push` without explicit user approval in the current request.
+  - Never run `git push` without explicit user approval in the current request (applies to both the root repo and `_bmad-output/`).
   - Commit messages and pull request titles/descriptions must carry no AI attribution (no `Co-Authored-By` trailer for a model or agent, no model or harness name, no "Generated with ..." line).
   - Never commit a secret (PAT, password, token, client secret, or connection string with credentials).
 
