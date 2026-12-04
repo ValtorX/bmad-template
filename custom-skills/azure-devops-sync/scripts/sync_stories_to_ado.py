@@ -407,7 +407,7 @@ _TABLE_SEP = re.compile(r"^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$")
 
 
 def _split_table_row(line: str) -> list[str]:
-    """Split a GFM pipe-table row into cell strings, respecting code spans and `\\|`."""
+    """Split a GFM 4.10 pipe-table row on unescaped `|` before inline parsing (`\\|` -> `|`)."""
     s = line.strip()
     if s.startswith("|"):
         s = s[1:]
@@ -424,36 +424,6 @@ def _split_table_row(line: str) -> list[str]:
     i = 0
     while i < len(s):
         ch = s[i]
-        if ch == "`":
-            run_end = i
-            while run_end < len(s) and s[run_end] == "`":
-                run_end += 1
-            tick_len = run_end - i
-            close_start = -1
-            scan = run_end
-            while scan < len(s):
-                if s[scan] == "`":
-                    c_end = scan
-                    while c_end < len(s) and s[c_end] == "`":
-                        c_end += 1
-                    if c_end - scan == tick_len:
-                        close_start = scan
-                        break
-                    scan = c_end
-                else:
-                    scan += 1
-            if close_start != -1:
-                ticks = "`" * tick_len
-                # GFM 4.10: escaped pipes inside code spans become literal pipes without splitting cells.
-                buf.append(ticks)
-                buf.append(s[run_end:close_start].replace("\\|", "|"))
-                buf.append(ticks)
-                i = close_start + tick_len
-            else:
-                # Unmatched backtick run: keep literal so trailing columns are not swallowed.
-                buf.append(s[i:run_end])
-                i = run_end
-            continue
         if ch == "\\":
             bs_end = i
             while bs_end < len(s) and s[bs_end] == "\\":
@@ -467,12 +437,6 @@ def _split_table_row(line: str) -> list[str]:
                     buf.append("\\" * bs_count)
                     cells.append("".join(buf).strip())
                     buf.clear()
-                i = bs_end + 1
-                continue
-            if bs_end < len(s) and s[bs_end] == "`" and bs_count % 2 == 1:
-                # Odd backslashes escape the following backtick so it does not open a code span.
-                buf.append("\\" * bs_count)
-                buf.append("`")
                 i = bs_end + 1
                 continue
             buf.append("\\" * bs_count)

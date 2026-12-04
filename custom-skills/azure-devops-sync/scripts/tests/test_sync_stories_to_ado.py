@@ -1491,12 +1491,12 @@ class SyncStoriesToAdoTests(unittest.TestCase):
             self.assertIn("BUG-01", bug_desired["fields"][ado.FIELD_ACCEPTANCE])
 
     def test_markdown_to_html_gfm_pipe_tables_and_non_table_pipes(self) -> None:
-        # Standard GFM pipe table with alignment, inline code pipe, escaped pipe, short/long rows
+        # Standard GFM 4.10 pipe table with alignment, escaped pipe in inline code, escaped pipe, short/long rows
         table_md = (
             "Intro paragraph.\n"
             "| ID | Command | Note |\n"
             "| :--- | :---: | ---: |\n"
-            "| R1 | `a | b` | alpha \\| beta |\n"
+            "| R1 | `a \\| b` | alpha \\| beta |\n"
             "| R2 | **ok** |\n"
             "| R3 | [doc](https://example.com) | keep | extra |\n\n"
             "After paragraph.\n"
@@ -1719,7 +1719,7 @@ class SyncStoriesToAdoTests(unittest.TestCase):
         self.assertIn("<ul><li>Parent bullet</li></ul><table><thead><tr><th>K</th><th>V</th></tr></thead>", html_ind)
         self.assertIn("<h4>Next Heading</h4>", html_ind)
 
-        # Escaped backticks in table header/body cells must not open a code span across the column delimiter
+        # GFM 4.10 splits cells on unescaped pipes before inline code parsing (including escaped/unescaped backticks)
         escaped_ticks_table = "| \\` | \\` |\n| --- | --- |\n| \\`left | right\\` |\n"
         html_esc = ado.markdown_to_html(escaped_ticks_table)
         self.assertEqual(
@@ -1727,15 +1727,22 @@ class SyncStoriesToAdoTests(unittest.TestCase):
             "<table><thead><tr><th>\\`</th><th>\\`</th></tr></thead>"
             "<tbody><tr><td>\\`left</td><td>right\\`</td></tr></tbody></table>",
         )
+        split_before_code_table = "| `left | right` |\n| --- | --- |\n| a | b |\n"
+        html_sbc = ado.markdown_to_html(split_before_code_table)
+        self.assertEqual(
+            html_sbc,
+            "<table><thead><tr><th>`left</th><th>right`</th></tr></thead>"
+            "<tbody><tr><td>a</td><td>b</td></tr></tbody></table>",
+        )
 
         # 2. Pipe-containing bullet terminates table cleanly
         bullet_term = "| A | B |\n| - | - |\n| 1 | 2 |\n- bullet | with pipe\n"
         html_bt = ado.markdown_to_html(bullet_term)
         self.assertIn("</tbody></table><ul><li>bullet | with pipe</li></ul>", html_bt)
 
-        # 3. _split_table_row: multi-backtick spans, \| in code spans, unmatched backticks, even/odd backslashes
+        # 3. _split_table_row: GFM 4.10 pipe escaping inside code spans, unmatched backticks, even/odd backslashes
         self.assertEqual(
-            ado._split_table_row("| ``a | b`` | `c \\| d` | unmatched ` tick | next |"),
+            ado._split_table_row("| ``a \\| b`` | `c \\| d` | unmatched ` tick | next |"),
             ["``a | b``", "`c | d`", "unmatched ` tick", "next"],
         )
         self.assertEqual(ado._split_table_row(r"| path\\ | next |"), [r"path\\", "next"])
