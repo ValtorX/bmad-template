@@ -63,15 +63,22 @@ items too; `--unsynced-only` forces unsynced filtering):
    and skip markdown metadata write-back cleanly). Preserves `Story N.x — Title` titles,
    `epic-N` / `story-N.x` tags, lettered IDs (`16.17b`, `10.p1`, `12.11p`), and `## Prior builds`
    supplement merging.
-2. **Standalone initiative plans (`standalone`, `standalone-bugs`):** `initiative-*/plan-*.md`.
+2. **Standalone plans (`standalone`, `standalone-bugs`):** `initiative-*/plan-*.md` and (when
+   `--initiative` is omitted) v7.2.0 root-level pre-commitment plans `_bmad-output/plan-*.md`.
    Plans with `type: bugfix` / `type: bug` or `bug-*` naming group into `standalone-bugs`; all
    other plans group into `standalone`.
-3. **Unplanned forged briefs (`forged`):** `initiative-*/forge-<slug>/forge-<slug>.md`. Excluded
-   from default discovery when `plan-<slug>*.md` already exists in the same initiative so planned
-   work is not duplicated (still selectable explicitly via `--file`).
+3. **Unplanned forged briefs (`forged`):** `initiative-*/forge-<slug>/forge-<slug>.md` and (when
+   `--initiative` is omitted) v7.2.0 root-level `_bmad-output/forge-<slug>/forge-<slug>.md`.
+   Excluded from default discovery when `plan-<slug>*.md` already exists at the same level so
+   planned work is not duplicated (still selectable explicitly via `--file`).
 4. **Backlog stories & bugs (`backlog-stories`, `backlog-bugs`):** `_bmad-output/backlog/*.md`.
    `<stem>.md` and `<stem>-plan.md` are paired into a single work item using `<stem>-plan.md` as
    primary when both exist.
+
+Both v7.0/v7.1 sections (`## Story` / `## Intent`, `## Acceptance Criteria`, `## Tasks & Acceptance`)
+and v7.2.0 sections (`## Description`, EARS `## Requirements` with optional `## Verification` GFM
+pipe tables, and optional `## Invariants & Boundaries`) are rendered cleanly into Azure DevOps HTML
+without altering v7.0/v7.1 sync digests.
 
 Optional selection filters:
 - `--epic N` — focus on epic `N` (backwards-compatible: includes synced stories on sync unless

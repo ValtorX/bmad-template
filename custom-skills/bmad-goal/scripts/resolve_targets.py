@@ -348,43 +348,211 @@ def is_under(path: Path, parent: Path) -> bool:
         return False
 
 
-def load_epic_verify_map(epic_dir: Path | None) -> dict[str, str]:
+def _validate_str_list_field(mapping: dict[str, Any], field: str, source_name: str) -> list[str]:
+    if field not in mapping or mapping[field] in (None, ""):
+        return []
+    val = mapping[field]
+    if not isinstance(val, list):
+        raise ResolveError(
+            f"{source_name}: invalid field {field!r}: expected a list of strings, got {type(val).__name__}."
+        )
+    out: list[str] = []
+    for idx, item in enumerate(val):
+        if not isinstance(item, str):
+            raise ResolveError(
+                f"{source_name}: invalid field {field!r}[{idx}]: expected a string, got {type(item).__name__}."
+            )
+        cleaned = item.strip()
+        if cleaned:
+            out.append(cleaned)
+    return out
+
+
+def _override_str_list_field(
+    fm: dict[str, Any], field: str, fallback: list[str], source_name: str
+) -> list[str]:
+    if field not in fm or fm[field] in (None, ""):
+        return list(fallback)
+    return _validate_str_list_field(fm, field, source_name)
+
+
+def _norm_entry_id(raw: Any) -> str:
+    key = str(raw).strip().lower()
+    return str(int(key)) if key.isdigit() else key
+
+
+def load_epic_entry_map(epic_dir: Path | None) -> tuple[dict[str, dict[str, Any]], str]:
     if not epic_dir:
-        return {}
+        return {}, "tickets.toml"
     toml_path = epic_dir / "tickets" / "tickets.toml"
     if not toml_path.is_file():
-        return {}
+        return {}, toml_path.name
     try:
         data = tomllib.loads(toml_path.read_text(encoding="utf-8-sig"))
     except (OSError, tomllib.TOMLDecodeError) as exc:
         raise ResolveError(f"Failed to read {toml_path}: {exc}") from exc
-    out: dict[str, str] = {}
+    out: dict[str, dict[str, Any]] = {}
     for row in data.get("entry") or []:
         if isinstance(row, dict) and row.get("id") is not None:
-            out[str(row["id"]).lower()] = str(row.get("verify") or "").strip()
-    return out
+            out[_norm_entry_id(row["id"])] = row
+    return out, toml_path.name
 
 
-def extract_verify_from_md(path: Path) -> str:
-    _, body = parse_frontmatter(path)
+def _resolve_context_paths(
+    entries: list[str], bases: tuple[Path | None, ...], project_root: Path
+) -> list[str]:
+    resolved: list[str] = []
+    for cand in entries:
+        if cand.startswith(("http://", "https://")):
+            resolved.append(cand)
+            continue
+        path_part, sep, frag = cand.partition("#")
+        path_str = path_part.strip()
+        if not path_str:
+            resolved.append(cand)
+            continue
+        suffix = f"{sep}{frag}" if sep else ""
+        if path_str.startswith("{project-root}"):
+            rel_part = path_str.removeprefix("{project-root}").replace("\\", "/").lstrip("/")
+            if rel_part:
+                try:
+                    p = (project_root / rel_part).resolve()
+                    if p.exists():
+                        resolved.append(rel_posix(p, project_root) + suffix)
+                        continue
+                except OSError:
+                    pass
+            resolved.append(cand)
+            continue
+        raw = Path(path_str)
+        if raw.is_absolute():
+            try:
+                if raw.exists():
+                    resolved.append(rel_posix(raw, project_root) + suffix)
+                    continue
+            except OSError:
+                pass
+            if raw.drive:
+                resolved.append(cand)
+                continue
+        clean_rel = path_str.replace("\\", "/").lstrip("/")
+        if not clean_rel:
+            resolved.append(cand)
+            continue
+        for base in bases:
+            if base is None:
+                continue
+            try:
+                p = (base / clean_rel).resolve()
+                if p.exists():
+                    resolved.append(rel_posix(p, project_root) + suffix)
+                    break
+            except OSError:
+                continue
+        else:
+            resolved.append(cand)
+    return resolved
+
+
+def extract_story_frontmatter_fields(
+    fm: dict[str, Any],
+    path: Path,
+    *,
+    bases: tuple[Path | None, ...],
+    project_root: Path,
+    fallbacks: dict[str, list[str]] | None = None,
+) -> tuple[list[str], list[str], list[str], list[str]]:
+    fb = fallbacks or {}
+    raw_context = _override_str_list_field(fm, "context", fb.get("context", []), path.name)
+    context = _resolve_context_paths(raw_context, bases, project_root)
+    okrs = _override_str_list_field(fm, "okrs", fb.get("okrs", []), path.name)
+    invariants = _override_str_list_field(fm, "invariants", fb.get("invariants", []), path.name)
+    covers = _override_str_list_field(fm, "covers", fb.get("covers", []), path.name)
+    return context, okrs, invariants, covers
+
+
+def read_leaf_file_metadata(
+    path: Path,
+    *,
+    bases: tuple[Path | None, ...],
+    project_root: Path,
+    fallbacks: dict[str, list[str]] | None = None,
+) -> tuple[str, list[str], list[str], list[str], list[str]]:
+    fm, body = parse_frontmatter(path)
     m = VERIFY_LINE_RE.search(body)
-    return m.group(1).strip() if m else ""
+    verify = m.group(1).strip() if m else ""
+    context, okrs, invariants, covers = extract_story_frontmatter_fields(
+        fm, path, bases=bases, project_root=project_root, fallbacks=fallbacks
+    )
+    return verify, context, okrs, invariants, covers
+
+
+def _hydrate_item(item: dict[str, Any], project_root: Path) -> None:
+    """Populate verify, context, okrs, invariants, and covers for a queued item on demand."""
+    source = item.get("_source")
+    if source == "spec_file":
+        spec_path: Path | None = item.get("_spec_path")
+        fm: dict[str, Any] = item.get("_spec_fm") or {}
+        if spec_path is not None:
+            context, okrs, invariants, covers = extract_story_frontmatter_fields(
+                fm, spec_path, bases=(project_root, spec_path.parent), project_root=project_root
+            )
+            item["context"] = context
+            item["okrs"] = okrs
+            item["invariants"] = invariants
+            item["covers"] = covers
+        return
+
+    entry_row: dict[str, Any] = item.get("_entry_row") or {}
+    entry_source: str = item.get("_entry_source") or "tickets.toml"
+    ticket_raw: dict[str, Any] = item.get("_ticket_raw") or {}
+    fallbacks: dict[str, list[str]] = {}
+    for field in ("context", "okrs", "invariants", "covers"):
+        if field in entry_row and entry_row[field] not in (None, ""):
+            fallbacks[field] = _validate_str_list_field(entry_row, field, entry_source)
+        elif field in ticket_raw and ticket_raw[field] not in (None, ""):
+            fallbacks[field] = _validate_str_list_field(ticket_raw, field, f"ticket {item['ref']}")
+        else:
+            fallbacks[field] = []
+
+    leaf_path: Path | None = item.get("_leaf_path")
+    bases: tuple[Path | None, ...] = item.get("_context_bases") or (project_root,)
+    if leaf_path is not None and leaf_path.is_file():
+        verify, context, okrs, invariants, covers = read_leaf_file_metadata(
+            leaf_path, bases=bases, project_root=project_root, fallbacks=fallbacks
+        )
+    else:
+        verify = ""
+        context = _resolve_context_paths(fallbacks["context"], bases, project_root)
+        okrs = list(fallbacks["okrs"])
+        invariants = list(fallbacks["invariants"])
+        covers = list(fallbacks["covers"])
+
+    if not verify and entry_row:
+        verify = str(entry_row.get("verify") or "").strip()
+
+    item["verify"] = verify
+    item["context"] = context
+    item["okrs"] = okrs
+    item["invariants"] = invariants
+    item["covers"] = covers
 
 
 def resolve_epic_metadata(
     epic_slug: str, initiative_dir: Path | None, project_root: Path
 ) -> dict[str, Any]:
     if not initiative_dir:
-        return {"epic_dir": None, "epic_file": None, "companions": [], "verify_map": {}}
+        return {"epic_dir": None, "epic_file": None, "companions": [], "entry_map": {}, "toml_name": "tickets.toml"}
     epic_dir = initiative_dir / "tickets" / epic_slug
     epic_file = epic_dir / f"{epic_slug}.md"
-    verify_map = load_epic_verify_map(epic_dir if epic_dir.is_dir() else None)
+    entry_map, toml_name = load_epic_entry_map(epic_dir if epic_dir.is_dir() else None)
     if not epic_file.is_file():
         return {
             "epic_dir": epic_dir if epic_dir.is_dir() else None,
             "epic_file": None,
             "companions": [],
-            "verify_map": verify_map,
+            "entry_map": entry_map,
+            "toml_name": toml_name,
         }
     fm, _ = parse_frontmatter(epic_file)
     raw_companions = fm.get("companions") or []
@@ -405,7 +573,8 @@ def resolve_epic_metadata(
         "epic_dir": epic_dir,
         "epic_file": rel_posix(epic_file, project_root),
         "companions": companions,
-        "verify_map": verify_map,
+        "entry_map": entry_map,
+        "toml_name": toml_name,
     }
 
 
@@ -459,15 +628,20 @@ def make_tracked_item(
             epic_meta_cache[epic_slug] = resolve_epic_metadata(epic_slug, initiative_dir, project_root)
         meta = epic_meta_cache[epic_slug]
         story_file = None
-        verify = ""
+        leaf_path: Path | None = None
         if ticket.get("file") and meta["epic_dir"]:
             sf = meta["epic_dir"] / "tickets" / str(ticket["file"])
             if sf.is_file():
                 story_file = rel_posix(sf, project_root)
-                verify = extract_verify_from_md(sf)
+                leaf_path = sf
         local_id = str(ticket["id"]) if ticket.get("id") is not None else str(ticket.get("file", ""))
-        if not verify:
-            verify = meta["verify_map"].get(local_id.lower(), "")
+        entry_row = meta["entry_map"].get(_norm_entry_id(local_id))
+        tickets_sub = (meta["epic_dir"] / "tickets") if meta["epic_dir"] else None
+        context_bases: tuple[Path | None, ...] = (
+            (project_root, leaf_path.parent, meta["epic_dir"], initiative_dir)
+            if leaf_path is not None
+            else (project_root, meta["epic_dir"], tickets_sub, initiative_dir)
+        )
         mark_args = [epic_slug, local_id]
         canon_key = ("initiative", epic_slug, local_id)
         return {
@@ -476,10 +650,15 @@ def make_tracked_item(
             "_epic": epic_slug,
             "_local_id": local_id,
             "_gated_by": list(ticket.get("gated_by") or []),
+            "_leaf_path": leaf_path,
+            "_context_bases": context_bases,
+            "_entry_row": entry_row,
+            "_entry_source": meta["toml_name"],
+            "_ticket_raw": ticket,
             "ref": str(ticket.get("ref") or local_id),
             "kind": str(ticket.get("type") or "story"),
             "title": str(ticket.get("title") or ""),
-            "verify": verify,
+            "verify": "",
             "state": str(ticket.get("state") or "planned"),
             "status": str(ticket.get("status") or ""),
             "hitl": bool(ticket.get("hitl", False)),
@@ -489,13 +668,18 @@ def make_tracked_item(
             "story_file": story_file,
             "spec_file": None,
             "companions": meta["companions"],
+            "covers": [],
+            "context": [],
+            "okrs": [],
+            "invariants": [],
             "mark_args": mark_args,
         }
 
     fname = str(ticket.get("file") or "")
     sf_path = (backlog_dir / fname) if (backlog_dir and fname) else None
-    story_file = rel_posix(sf_path, project_root) if (sf_path and sf_path.is_file()) else None
-    verify = extract_verify_from_md(sf_path) if (sf_path and sf_path.is_file()) else ""
+    leaf_path = sf_path if (sf_path and sf_path.is_file()) else None
+    story_file = rel_posix(leaf_path, project_root) if leaf_path is not None else None
+    context_bases = (project_root, leaf_path.parent) if leaf_path is not None else (project_root, backlog_dir)
     ref = str(ticket.get("ref") or fname or ticket.get("id") or "")
     mark_ref = fname or ref
     canon_key = ("backlog", mark_ref)
@@ -505,10 +689,15 @@ def make_tracked_item(
         "_epic": "backlog",
         "_local_id": str(ticket.get("id") or fname),
         "_gated_by": list(ticket.get("gated_by") or []),
+        "_leaf_path": leaf_path,
+        "_context_bases": context_bases,
+        "_entry_row": None,
+        "_entry_source": "",
+        "_ticket_raw": ticket,
         "ref": ref,
         "kind": str(ticket.get("type") or "story"),
         "title": str(ticket.get("title") or ""),
-        "verify": verify,
+        "verify": "",
         "state": str(ticket.get("state") or "backlog"),
         "status": str(ticket.get("status") or ""),
         "hitl": bool(ticket.get("hitl", False)),
@@ -518,6 +707,10 @@ def make_tracked_item(
         "story_file": story_file,
         "spec_file": story_file,
         "companions": [],
+        "covers": [],
+        "context": [],
+        "okrs": [],
+        "invariants": [],
         "mark_args": ["backlog", mark_ref],
     }
 
@@ -547,6 +740,8 @@ def make_spec_file_item(path: Path, project_root: Path) -> dict[str, Any]:
         "_epic": "",
         "_local_id": "",
         "_gated_by": [],
+        "_spec_path": path,
+        "_spec_fm": fm,
         "ref": rel,
         "kind": kind,
         "title": title,
@@ -560,6 +755,10 @@ def make_spec_file_item(path: Path, project_root: Path) -> dict[str, Any]:
         "story_file": None,
         "spec_file": rel,
         "companions": [],
+        "covers": [],
+        "context": [],
+        "okrs": [],
+        "invariants": [],
         "mark_args": None,
     }
 
@@ -818,6 +1017,7 @@ def resolve_targets(
                 }
             )
         else:
+            _hydrate_item(item, project_root)
             queue.append(item)
 
     queue_pos = {item["_key"]: idx for idx, item in enumerate(queue)}

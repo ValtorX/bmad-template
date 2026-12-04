@@ -1325,6 +1325,521 @@ class SyncStoriesToAdoTests(unittest.TestCase):
                 )
             self.assertEqual(rc4, 0)
 
+    def test_v720_root_precommitment_discovery_superseding_initiative_filter_and_duplicate_collision(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = root / "_bmad-output"
+            init_dir = store / "initiative-alpha"
+            init_dir.mkdir(parents=True)
+
+            # Root-level pre-commitment runs (v7.2.0)
+            (store / "plan-root-feature.md").write_text(
+                "---\ntitle: Root Feature\ntype: feature\nstatus: ready-for-dev\n---\n## Intent\nRoot plan.\n",
+                encoding="utf-8",
+            )
+            (store / "plan-bug-root-crash.md").write_text(
+                "---\ntitle: Root Crash Fix\ntype: bug\nstatus: ready-for-dev\n---\n## Intent\nFix root crash.\n",
+                encoding="utf-8",
+            )
+            # Root forge superseded by root plan-root-feature.md
+            (store / "forge-root-feature").mkdir()
+            (store / "forge-root-feature" / "forge-root-feature.md").write_text(
+                "---\ntitle: Superseded Root Forge\n---\n# Forge\n",
+                encoding="utf-8",
+            )
+            # Root unplanned forged brief
+            (store / "forge-root-idea").mkdir()
+            (store / "forge-root-idea" / "forge-root-idea.md").write_text(
+                "---\ntitle: Unplanned Root Idea\n---\n## Decisions\nKeep it simple.\n",
+                encoding="utf-8",
+            )
+            # Initiative-level forge with same slug as root plan MUST NOT be suppressed by root plan
+            (init_dir / "forge-root-feature").mkdir()
+            (init_dir / "forge-root-feature" / "forge-root-feature.md").write_text(
+                "---\ntitle: Initiative Forge Same Slug\n---\n## Decisions\nScoped to initiative.\n",
+                encoding="utf-8",
+            )
+            (init_dir / "plan-init-only.md").write_text(
+                "---\ntitle: Init Only Plan\ntype: feature\n---\n## Intent\nInit only.\n",
+                encoding="utf-8",
+            )
+            # Root-level forge with same slug as initiative plan MUST NOT be suppressed by initiative plan
+            (store / "forge-init-only").mkdir()
+            (store / "forge-init-only" / "forge-init-only.md").write_text(
+                "---\ntitle: Root Forge Same Slug As Init Plan\n---\n## Decisions\nRoot-level brief.\n",
+                encoding="utf-8",
+            )
+
+            with mock.patch.object(ado, "REPO_ROOT", root):
+                all_items = ado.discover_all_items(store)
+                init_only_items = ado.discover_all_items(store, initiative="initiative-alpha")
+
+            by_source = {item.source: item for item in all_items}
+            self.assertIn("_bmad-output/plan-root-feature.md", by_source)
+            self.assertEqual(by_source["_bmad-output/plan-root-feature.md"].group, "standalone")
+            self.assertIn("_bmad-output/plan-bug-root-crash.md", by_source)
+            self.assertEqual(by_source["_bmad-output/plan-bug-root-crash.md"].group, "standalone-bugs")
+            self.assertEqual(ado.resolve_work_item_type(by_source["_bmad-output/plan-bug-root-crash.md"]), "Bug")
+            self.assertNotIn("_bmad-output/forge-root-feature/forge-root-feature.md", by_source)
+            self.assertIn("_bmad-output/forge-root-idea/forge-root-idea.md", by_source)
+            self.assertEqual(by_source["_bmad-output/forge-root-idea/forge-root-idea.md"].group, "forged")
+            self.assertIn("_bmad-output/initiative-alpha/forge-root-feature/forge-root-feature.md", by_source)
+            self.assertEqual(
+                by_source["_bmad-output/initiative-alpha/forge-root-feature/forge-root-feature.md"].group,
+                "forged",
+            )
+            self.assertIn("_bmad-output/forge-init-only/forge-init-only.md", by_source)
+            self.assertEqual(by_source["_bmad-output/forge-init-only/forge-init-only.md"].group, "forged")
+
+            # Passing --initiative excludes root-level pre-commitment files
+            init_sources = {item.source for item in init_only_items}
+            self.assertEqual(
+                init_sources,
+                {
+                    "_bmad-output/initiative-alpha/plan-init-only.md",
+                    "_bmad-output/initiative-alpha/forge-root-feature/forge-root-feature.md",
+                },
+            )
+
+            # Duplicate slug collision across root and initiative is caught by find_duplicate_item_tags
+            (store / "plan-init-only.md").write_text(
+                "---\ntitle: Colliding Root Plan\ntype: feature\n---\n## Intent\nCollide.\n",
+                encoding="utf-8",
+            )
+            with mock.patch.object(ado, "REPO_ROOT", root):
+                colliding_items = ado.discover_all_items(store)
+            dups = ado.find_duplicate_item_tags(colliding_items)
+            self.assertIn("bmad-item-init-only", dups)
+            self.assertEqual(len(dups["bmad-item-init-only"]), 2)
+
+    def test_v720_sections_ears_invariants_verification_and_optional_omission(self) -> None:
+        v720_full_md = (
+            "---\n"
+            "id: 3\n"
+            "type: story\n"
+            "title: Enforce rate limits\n"
+            "status: ready-for-dev\n"
+            "---\n"
+            "# Enforce rate limits\n\n"
+            "## Description\n\n"
+            "Applies per-tenant API rate limiting without breaking burst callers.\n\n"
+            "## Requirements\n\n"
+            "- **E01-REQ-01 — Allow within quota:** WHEN requests stay under quota, the gateway shall return 200.\n"
+            "- **E01-REQ-02 — Reject overflow:** IF requests exceed quota, THEN the gateway shall return 429.\n\n"
+            "## Invariants & Boundaries\n\n"
+            "- Binding invariants: `INV-1` (tenant isolation)\n"
+            "- Must not change: health probe endpoint\n\n"
+            "## Verification\n\n"
+            "| Case / ID | Input / Condition | Expected Observable Output | Check Method |\n"
+            "| --- | --- | --- | --- |\n"
+            "| E01-REQ-01 | 5 req/s | HTTP 200 | Automated test |\n"
+            "| E01-REQ-02 | 500 req/s | HTTP 429 | Negative test |\n\n"
+            "Verify: gateway rate limit test suite passes.\n"
+        )
+        story_epic = ado._story_from_text(v720_full_md, 1, "3", "_bmad-output/e1/3-plan.md", "Fallback")
+        self.assertIn("per-tenant API rate limiting", story_epic.story_statement)
+        self.assertIn("### Invariants & Boundaries", story_epic.context)
+        self.assertIn("INV-1", story_epic.context)
+        self.assertIn("E01-REQ-01", story_epic.acceptance_criteria)
+        self.assertIn("### Verification", story_epic.acceptance_criteria)
+
+        desired = ado.build_desired(story_epic, _make_args())
+        desc_html = desired["fields"][ado.FIELD_DESCRIPTION]
+        ac_html = desired["fields"][ado.FIELD_ACCEPTANCE]
+        self.assertIn("Invariants &amp; Boundaries", desc_html)
+        self.assertIn("<table><thead><tr><th>Case / ID</th>", ac_html)
+        self.assertIn("<td>E01-REQ-02</td><td>500 req/s</td><td>HTTP 429</td><td>Negative test</td>", ac_html)
+        self.assertIn("Verify: gateway rate limit test suite passes.", ac_html)
+
+        # Optional Invariants & Boundaries and Verification omitted cleanly
+        v720_minimal_md = (
+            "---\n"
+            "id: 4\n"
+            "type: story\n"
+            "title: Minimal EARS story\n"
+            "---\n"
+            "# Minimal EARS story\n\n"
+            "## Description\n\n"
+            "Adds minimal telemetry.\n\n"
+            "## Requirements\n\n"
+            "- **E01-REQ-03 — Emit metric:** WHEN login succeeds, telemetry shall record `auth.ok`.\n"
+        )
+        story_min = ado._story_from_text(v720_minimal_md, 1, "4", "_bmad-output/e1/4-plan.md", "Fallback")
+        self.assertEqual(story_min.context, "")
+        self.assertIn("E01-REQ-03", story_min.acceptance_criteria)
+        self.assertNotIn("### Verification", story_min.acceptance_criteria)
+
+        # v7.2.0 bug with EARS Acceptance Criteria
+        with tempfile.TemporaryDirectory() as tmp:
+            bug_path = Path(tmp) / "bug-timeout.md"
+            bug_path.write_text(
+                "---\n"
+                "type: bug\n"
+                "title: Fix worker timeout\n"
+                "---\n"
+                "# Fix worker timeout\n\n"
+                "## Description\n\n"
+                "Worker hangs after 30s idle.\n\n"
+                "## Acceptance Criteria\n\n"
+                "- **BUG-01 — Expected behavior:** WHEN idle exceeds 30s, the worker shall recycle cleanly.\n",
+                encoding="utf-8",
+            )
+            bug_story = ado.parse_standalone_file(bug_path, kind="backlog", slug="bug-timeout")
+            self.assertEqual(ado.resolve_work_item_type(bug_story), "Bug")
+            bug_desired = ado.build_desired(bug_story, _make_args())
+            self.assertIn(ado.FIELD_REPRO_STEPS, bug_desired["fields"])
+            self.assertIn("BUG-01", bug_desired["fields"][ado.FIELD_ACCEPTANCE])
+
+    def test_markdown_to_html_gfm_pipe_tables_and_non_table_pipes(self) -> None:
+        # Standard GFM 4.10 pipe table with alignment, escaped pipe in inline code, escaped pipe, short/long rows
+        table_md = (
+            "Intro paragraph.\n"
+            "| ID | Command | Note |\n"
+            "| :--- | :---: | ---: |\n"
+            "| R1 | `a \\| b` | alpha \\| beta |\n"
+            "| R2 | **ok** |\n"
+            "| R3 | [doc](https://example.com) | keep | extra |\n\n"
+            "After paragraph.\n"
+        )
+        table_html = ado.markdown_to_html(table_md)
+        self.assertIn("<p>Intro paragraph.</p>", table_html)
+        self.assertIn(
+            "<table><thead><tr><th>ID</th><th>Command</th><th>Note</th></tr></thead><tbody>"
+            "<tr><td>R1</td><td><code>a | b</code></td><td>alpha | beta</td></tr>"
+            "<tr><td>R2</td><td><strong>ok</strong></td><td></td></tr>"
+            '<tr><td>R3</td><td><a href="https://example.com">doc</a></td><td>keep</td></tr>'
+            "</tbody></table>",
+            table_html,
+        )
+        self.assertIn("<p>After paragraph.</p>", table_html)
+
+        # Table without outer pipes and header-only table
+        no_outer = ado.markdown_to_html("Col A | Col B\n--- | ---\n1 | 2\n")
+        self.assertEqual(
+            no_outer,
+            "<table><thead><tr><th>Col A</th><th>Col B</th></tr></thead><tbody><tr><td>1</td><td>2</td></tr></tbody></table>",
+        )
+        header_only = ado.markdown_to_html("| Only Header |\n| --- |\n")
+        self.assertEqual(header_only, "<table><thead><tr><th>Only Header</th></tr></thead></table>")
+
+        # Table inside fenced code block stays <pre><code>
+        fenced = ado.markdown_to_html("```\n| A | B |\n| --- | --- |\n| 1 | 2 |\n```\n")
+        self.assertNotIn("<table>", fenced)
+        self.assertIn("<pre><code>", fenced)
+
+        # Non-table pipes stay <p> (prose, mismatched column counts, bare --- rule)
+        prose_pipes = ado.markdown_to_html("Use `--auth auto|entra|pat` or `a | b`.\n")
+        self.assertEqual(prose_pipes, "<p>Use <code>--auth auto|entra|pat</code> or <code>a | b</code>.</p>")
+
+        mismatch = ado.markdown_to_html("A | B | C\n--- | ---\n1 | 2 | 3\n")
+        self.assertNotIn("<table>", mismatch)
+        self.assertIn("<p>A | B | C<br>--- | ---<br>1 | 2 | 3</p>", mismatch)
+
+        pipe_before_hr = ado.markdown_to_html("A | B\n---\n")
+        self.assertEqual(pipe_before_hr, "<p>A | B</p><hr>")
+
+    def test_v70_v71_legacy_rendering_and_sync_digest_stability(self) -> None:
+        args = _make_args()
+        legacy_story_md = (
+            "---\n"
+            "title: Legacy auth story\n"
+            "status: ready-for-dev\n"
+            "---\n"
+            "# Story 2.1 — Legacy auth story\n\n"
+            "## Story\n"
+            "As a user I want `--mode committed|local` login.\n\n"
+            "## Context\n"
+            "Supports `a | b` without table separators.\n\n"
+            "## Acceptance Criteria\n"
+            "- Given valid creds\n"
+            "- When logging in\n"
+            "- Then token is issued\n"
+        )
+        legacy_story = ado._story_from_text(
+            legacy_story_md, 2, "1", "_bmad-output/init/tickets/epic/tickets/1-plan.md", "Fallback"
+        )
+        d_story = ado.build_desired(legacy_story, args)
+        self.assertEqual(d_story["hash"], "6282a3085f07")
+        self.assertIn(f"{ado.SYNC_TAG_PREFIX}6282a3085f07", d_story["tags"])
+        self.assertNotIn("<table>", d_story["fields"][ado.FIELD_DESCRIPTION])
+        self.assertIn("<ul><li>Given valid creds</li>", d_story["fields"][ado.FIELD_ACCEPTANCE])
+
+        legacy_plan_md = (
+            "---\n"
+            "title: Legacy plan\n"
+            "type: feature\n"
+            "ticket: 2\n"
+            "status: in-progress\n"
+            "---\n"
+            "<frozen-after-approval>\n"
+            "## Intent\n"
+            "**Problem:** Legacy issue with `x | y` syntax.\n"
+            "**Approach:** Fix it cleanly.\n\n"
+            "## Boundaries & Constraints\n"
+            "- Always keep compatibility.\n"
+            "</frozen-after-approval>\n\n"
+            "## Tasks & Acceptance\n"
+            "**Execution:**\n"
+            "- [ ] Update handler\n\n"
+            "**Acceptance Criteria:**\n"
+            "- Given input A\n"
+            "- When executed\n"
+            "- Then output B\n"
+        )
+        legacy_plan = ado._story_from_text(
+            legacy_plan_md, 2, "1", "_bmad-output/init/tickets/epic/tickets/1-plan.md", "Fallback"
+        )
+        d_plan = ado.build_desired(legacy_plan, args)
+        self.assertEqual(d_plan["hash"], "07ef76bc18e0")
+        self.assertIn(f"{ado.SYNC_TAG_PREFIX}07ef76bc18e0", d_plan["tags"])
+        self.assertIn("Boundaries &amp; Constraints", d_plan["fields"][ado.FIELD_DESCRIPTION])
+        self.assertIn("<ul><li>Given input A</li>", d_plan["fields"][ado.FIELD_ACCEPTANCE])
+
+        # Build plan with BOTH Tasks & Acceptance (Acceptance Criteria) AND Verification excludes Verification & preserves hash
+        plan_with_verification = legacy_plan_md + (
+            "\n## Verification\n\n"
+            "**Commands:**\n"
+            "- `pytest` -- expected: passes\n"
+        )
+        plan_with_ver_story = ado._story_from_text(
+            plan_with_verification, 2, "1", "_bmad-output/init/tickets/epic/tickets/1-plan.md", "Fallback"
+        )
+        d_plan_ver = ado.build_desired(plan_with_ver_story, args)
+        self.assertEqual(d_plan_ver["hash"], d_plan["hash"])
+        self.assertEqual(d_plan_ver["fields"][ado.FIELD_ACCEPTANCE], d_plan["fields"][ado.FIELD_ACCEPTANCE])
+        self.assertNotIn("pytest", d_plan_ver["fields"][ado.FIELD_ACCEPTANCE])
+
+    def test_v720_epic_leaf_discovery_file_selection_and_plan_precedence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = root / "_bmad-output"
+            epic_tickets = store / "initiative-v720" / "tickets" / "epic-core" / "tickets"
+            epic_tickets.mkdir(parents=True)
+            (store / "initiative-v720" / "tickets" / "tickets.toml").write_text(
+                '[[epic]]\nid = 1\nslug = "epic-core"\ntitle = "Core"\n',
+                encoding="utf-8",
+            )
+            (epic_tickets / "tickets.toml").write_text(
+                '[[entry]]\nid = 1\ntitle = "Refined leaf only"\n'
+                '[[entry]]\nid = 2\ntitle = "Refined bug leaf"\n'
+                '[[entry]]\nid = 3\ntitle = "Planned story"\n',
+                encoding="utf-8",
+            )
+            leaf1 = epic_tickets / "story-refined-leaf.md"
+            leaf1.write_text(
+                "---\nid: 1\ntype: story\ntitle: Refined leaf only\n---\n"
+                "# Refined leaf only\n\n"
+                "## Description\n\nImplements EARS workflow.\n\n"
+                "## Requirements\n\n- **E01-REQ-01:** WHEN invoked, tool shall emit JSON.\n\n"
+                "## Invariants & Boundaries\n\n- Binding invariants: `INV-1`\n\n"
+                "## Verification\n\n| ID | Check |\n| - | -- |\n| E01-REQ-01 | CLI |\n",
+                encoding="utf-8",
+            )
+            leaf2 = epic_tickets / "bug-refined.md"
+            leaf2.write_text(
+                "---\nid: 2\ntype: bug\ntitle: Fix parser bug\n---\n"
+                "# Fix parser bug\n\n## Description\n\nFix crash.\n\n"
+                "## Acceptance Criteria\n\n- **BUG-01:** WHEN empty, parser shall return empty list.\n",
+                encoding="utf-8",
+            )
+            leaf3 = epic_tickets / "story-planned.md"
+            leaf3.write_text(
+                "---\nid: 3\ntype: story\ntitle: Planned story\n---\n"
+                "## Description\n\nLeaf body.\n\n## Requirements\n\n- Leaf req.\n",
+                encoding="utf-8",
+            )
+            plan3 = epic_tickets / "story-planned-plan.md"
+            plan3.write_text(
+                "---\ntitle: Planned story\nticket: 3\nstatus: in-progress\n---\n"
+                "<intent-contract>\n## Intent\nPlan wins over leaf.\n</intent-contract>\n\n"
+                "## Tasks & Acceptance\n**Acceptance Criteria:**\n- Plan AC.\n",
+                encoding="utf-8",
+            )
+
+            with mock.patch.object(ado, "REPO_ROOT", root):
+                discovered = ado.discover_all_items(store)
+                by_key = {item.key: item for item in discovered}
+
+                s1 = by_key["1.1"]
+                self.assertEqual(s1.record_path, leaf1)
+                self.assertIn("Implements EARS workflow.", s1.story_statement)
+                self.assertIn("INV-1", s1.context)
+                self.assertIn("E01-REQ-01", s1.acceptance_criteria)
+                self.assertIn("### Verification", s1.acceptance_criteria)
+
+                s2 = by_key["1.2"]
+                self.assertEqual(s2.record_path, leaf2)
+                self.assertEqual(ado.resolve_work_item_type(s2), "Bug")
+
+                # When *-plan.md exists, plan takes precedence over leaf
+                s3 = by_key["1.3"]
+                self.assertEqual(s3.record_path, plan3)
+                self.assertIn("Plan wins over leaf.", s3.story_statement)
+                self.assertNotIn("<intent-contract>", s3.story_statement)
+                self.assertIn("Plan AC.", s3.acceptance_criteria)
+
+                # Explicit --file on epic leaf without plan loads with full epic metadata
+                f1 = ado.collect_file_items([str(leaf1)], store)
+                self.assertEqual(len(f1), 1)
+                self.assertEqual(f1[0].key, "1.1")
+                self.assertEqual(f1[0].record_path, leaf1.resolve())
+
+                # Explicit --file on epic leaf WITH paired plan uses plan as primary and deduplicates
+                f3 = ado.collect_file_items([str(leaf3), str(plan3)], store)
+                self.assertEqual(len(f3), 1)
+                self.assertEqual(f3[0].key, "1.3")
+                self.assertEqual(f3[0].record_path, plan3.resolve())
+
+    def test_markdown_to_html_table_edge_cases_and_v720_fallbacks(self) -> None:
+        # 1. Table closing a preceding list directly (no blank line) and indented table under a list item
+        list_then_table = (
+            "- Item one\n"
+            "| A | B |\n"
+            "| - | -- |\n"
+            "| 1 | 2 |\n"
+            "Verify: done\n"
+        )
+        html_lt = ado.markdown_to_html(list_then_table)
+        self.assertEqual(
+            html_lt,
+            "<ul><li>Item one</li></ul>"
+            "<table><thead><tr><th>A</th><th>B</th></tr></thead>"
+            "<tbody><tr><td>1</td><td>2</td></tr></tbody></table>"
+            "<p>Verify: done</p>",
+        )
+
+        indented_table = (
+            "- Parent bullet\n"
+            "  | K | V |\n"
+            "  | :- | -: |\n"
+            "  | x | y |\n"
+            "## Next Heading\n"
+        )
+        html_ind = ado.markdown_to_html(indented_table)
+        self.assertIn("<ul><li>Parent bullet</li></ul><table><thead><tr><th>K</th><th>V</th></tr></thead>", html_ind)
+        self.assertIn("<h4>Next Heading</h4>", html_ind)
+
+        # GFM 4.10 splits cells on unescaped pipes before inline code parsing (including escaped/unescaped backticks)
+        escaped_ticks_table = "| \\` | \\` |\n| --- | --- |\n| \\`left | right\\` |\n"
+        html_esc = ado.markdown_to_html(escaped_ticks_table)
+        self.assertEqual(
+            html_esc,
+            "<table><thead><tr><th>\\`</th><th>\\`</th></tr></thead>"
+            "<tbody><tr><td>\\`left</td><td>right\\`</td></tr></tbody></table>",
+        )
+        split_before_code_table = "| `left | right` |\n| --- | --- |\n| a | b |\n"
+        html_sbc = ado.markdown_to_html(split_before_code_table)
+        self.assertEqual(
+            html_sbc,
+            "<table><thead><tr><th>`left</th><th>right`</th></tr></thead>"
+            "<tbody><tr><td>a</td><td>b</td></tr></tbody></table>",
+        )
+
+        # 2. Pipe-containing bullet terminates table cleanly
+        bullet_term = "| A | B |\n| - | - |\n| 1 | 2 |\n- bullet | with pipe\n"
+        html_bt = ado.markdown_to_html(bullet_term)
+        self.assertIn("</tbody></table><ul><li>bullet | with pipe</li></ul>", html_bt)
+
+        # 3. _split_table_row: GFM 4.10 pipe escaping inside code spans, unmatched backticks, even/odd backslashes
+        self.assertEqual(
+            ado._split_table_row("| ``a \\| b`` | `c \\| d` | unmatched ` tick | next |"),
+            ["``a | b``", "`c | d`", "unmatched ` tick", "next"],
+        )
+        self.assertEqual(ado._split_table_row(r"| path\\ | next |"), [r"path\\", "next"])
+        self.assertEqual(ado._split_table_row(r"| path\\| next |"), [r"path\\", "next"])
+        self.assertEqual(ado._split_table_row(r"| path\\\| stayed | next |"), [r"path\\| stayed", "next"])
+
+        # 4. Verification-only doc, empty **Acceptance Criteria:** fallthrough, <intent-contract> stripping, supplement Description
+        ver_only_md = "---\ntitle: Verify only\n---\n## Description\nDesc.\n\n## Verification\nVerify: works.\n"
+        self.assertEqual(ado._acceptance_criteria(ver_only_md), "Verify: works.")
+
+        empty_ac_fallthrough = (
+            "## Tasks & Acceptance\n"
+            "**Execution:**\n- [ ] Step\n\n"
+            "**Acceptance Criteria:**\n\n"
+            "## Requirements\n"
+            "- REQ-01: WHEN called, returns 200.\n"
+        )
+        self.assertIn("REQ-01", ado._acceptance_criteria(empty_ac_fallthrough))
+
+        intent_contract_md = (
+            "<intent-contract reason=\"frozen\">\n"
+            "## Intent\nCore intent.\n"
+            "</intent-contract>\n"
+        )
+        self.assertEqual(ado._section(intent_contract_md, r"Intent"), "Core intent.")
+
+        base_story = ado._story_from_text("## Intent\nBase.\n", 1, "1", "plan.md", "Base")
+        ado._append_supplement(
+            base_story,
+            "---\ntitle: Follow-up\n---\n## Description\nSupplement description.\n",
+            "supp.md",
+            "supp.md",
+        )
+        self.assertIn("Supplement description.", base_story.context)
+
+    def test_v720_main_discover_and_dry_run_end_to_end(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = root / "_bmad-output"
+            store.mkdir(parents=True)
+            (store / "plan-root-v720.md").write_text(
+                "---\ntitle: Root V720 Plan\ntype: feature\nstatus: ready-for-dev\n---\n"
+                "<intent-contract>\n## Intent\nShip v7.2.0 root plan.\n</intent-contract>\n"
+                "## Requirements\n- **REQ-01:** WHEN run, tool shall succeed.\n"
+                "## Verification\n| ID | Expected |\n| - | - |\n| REQ-01 | OK |\n",
+                encoding="utf-8",
+            )
+            (store / "forge-root-idea").mkdir()
+            (store / "forge-root-idea" / "forge-root-idea.md").write_text(
+                "---\ntitle: Root Forged Idea\n---\n## Decisions\nValidate fast.\n",
+                encoding="utf-8",
+            )
+
+            buf_disc = io.StringIO()
+            with mock.patch.object(ado, "REPO_ROOT", root), redirect_stdout(buf_disc):
+                rc_disc = ado.main(
+                    ["--project-root", str(root), "--store", str(store), "--discover", "--json"]
+                )
+            self.assertEqual(rc_disc, 0)
+            disc_data = json.loads(buf_disc.getvalue())
+            self.assertEqual(disc_data["total"], 2)
+            discovered_keys = {
+                item["key"]
+                for group_items in disc_data["groups"].values()
+                for item in group_items
+            }
+            self.assertEqual(discovered_keys, {"root-v720", "forge-root-idea"})
+
+            fake_client = FakeAdoClient(project="DemoProj", parents={4001: []})
+            buf_dry = io.StringIO()
+            with (
+                mock.patch.object(ado, "REPO_ROOT", root),
+                mock.patch.object(ado, "resolve_auth", return_value=("Bearer tok", "Entra")),
+                mock.patch.object(ado, "AdoClient", return_value=fake_client),
+                mock.patch.object(ado, "detect_ado_from_git", return_value=(None, None)),
+                redirect_stdout(buf_dry),
+            ):
+                rc_dry = ado.main(
+                    [
+                        "--project-root",
+                        str(root),
+                        "--store",
+                        str(store),
+                        "--org-url",
+                        "https://dev.azure.com/Org",
+                        "--project",
+                        "DemoProj",
+                        "--parent-id",
+                        "4001",
+                        "--dry-run",
+                    ]
+                )
+            self.assertEqual(rc_dry, 0, msg=buf_dry.getvalue())
+            self.assertIn("[dry-run] CREATE", buf_dry.getvalue())
+            self.assertIn("Root V720 Plan", buf_dry.getvalue())
+            self.assertIn("Root Forged Idea", buf_dry.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

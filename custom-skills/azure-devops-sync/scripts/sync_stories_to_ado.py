@@ -6,9 +6,11 @@ into Azure DevOps as child work items, and record ADO metadata back into local f
 Source of truth: the BMad v7 ticket tree under the store (default `_bmad-output/`).
   - Epic stories: `[[epic]]` in `initiative-*/tickets/tickets.toml` and `[[entry]]` tables
     in `<epic folder>/tickets/tickets.toml`, enriched by matching `*-plan.md` files.
-  - Standalone plans: `initiative-*/plan-*.md` (grouped into `standalone` / `standalone-bugs`).
-  - Unplanned forged briefs: `initiative-*/forge-<slug>/forge-<slug>.md` when no
-    `plan-<slug>*.md` exists in the same initiative (grouped into `forged`).
+  - Standalone plans: `initiative-*/plan-*.md` and (when `--initiative` is omitted) root-level
+    `plan-*.md` directly under the store (grouped into `standalone` / `standalone-bugs`).
+  - Unplanned forged briefs: `initiative-*/forge-<slug>/forge-<slug>.md` and (when `--initiative`
+    is omitted) root-level `forge-<slug>/forge-<slug>.md` when no `plan-<slug>*.md` exists at
+    the same level (grouped into `forged`).
   - Backlog items: `backlog/*.md`, pairing `<stem>.md` and `<stem>-plan.md` into one item
     with `<stem>-plan.md` as primary (grouped into `backlog-stories` / `backlog-bugs`).
 
@@ -401,6 +403,67 @@ _BULLET = re.compile(r"^(\s*)[-*+]\s+(.*)$")
 _ORDERED = re.compile(r"^(\s*)\d+[.)]\s+(.*)$")
 _HRULE = re.compile(r"^\s*(?:-{3,}|\*{3,}|_{3,})\s*$")
 _FENCE = re.compile(r"^\s*```")
+_TABLE_SEP = re.compile(r"^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$")
+
+
+def _split_table_row(line: str) -> list[str]:
+    """Split a GFM 4.10 pipe-table row on unescaped `|` before inline parsing (`\\|` -> `|`)."""
+    s = line.strip()
+    if s.startswith("|"):
+        s = s[1:]
+    if s.endswith("|"):
+        bs = 0
+        j = len(s) - 2
+        while j >= 0 and s[j] == "\\":
+            bs += 1
+            j -= 1
+        if bs % 2 == 0:
+            s = s[:-1]
+    cells: list[str] = []
+    buf: list[str] = []
+    i = 0
+    while i < len(s):
+        ch = s[i]
+        if ch == "\\":
+            bs_end = i
+            while bs_end < len(s) and s[bs_end] == "\\":
+                bs_end += 1
+            bs_count = bs_end - i
+            if bs_end < len(s) and s[bs_end] == "|":
+                if bs_count % 2 == 1:
+                    buf.append("\\" * (bs_count - 1))
+                    buf.append("|")
+                else:
+                    buf.append("\\" * bs_count)
+                    cells.append("".join(buf).strip())
+                    buf.clear()
+                i = bs_end + 1
+                continue
+            buf.append("\\" * bs_count)
+            i = bs_end
+            continue
+        if ch == "|":
+            cells.append("".join(buf).strip())
+            buf.clear()
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    cells.append("".join(buf).strip())
+    return cells
+
+
+def _parse_table_header(header_line: str, sep_line: str) -> list[str] | None:
+    """Return header cells if `header_line` + `sep_line` start a valid GFM pipe table."""
+    if "|" not in header_line or "|" not in sep_line:
+        return None
+    if not _TABLE_SEP.match(sep_line):
+        return None
+    headers = _split_table_row(header_line)
+    seps = _split_table_row(sep_line)
+    if not headers or len(headers) != len(seps):
+        return None
+    return headers
 
 
 def _render_inline(text: str) -> str:
@@ -484,7 +547,9 @@ def markdown_to_html(markdown: str) -> str:
         parts.append(f"<li>{content}")
         stack[-1][2] = True
 
-    for raw in lines:
+    idx = 0
+    while idx < len(lines):
+        raw = lines[idx]
         if _FENCE.match(raw):
             if in_fence:
                 parts.append("<pre><code>" + html.escape("\n".join(fence), quote=False) + "</code></pre>")
@@ -494,19 +559,23 @@ def markdown_to_html(markdown: str) -> str:
                 flush_paragraph()
                 close_lists()
                 in_fence = True
+            idx += 1
             continue
         if in_fence:
             fence.append(raw)
+            idx += 1
             continue
 
         if not raw.strip():
             flush_paragraph()
+            idx += 1
             continue
 
         if _HRULE.match(raw):
             flush_paragraph()
             close_lists()
             parts.append("<hr>")
+            idx += 1
             continue
 
         heading = _HEADING.match(raw)
@@ -515,6 +584,7 @@ def markdown_to_html(markdown: str) -> str:
             close_lists()
             level = min(len(heading.group(1)) + 2, 6)
             parts.append(f"<h{level}>{_render_inline(heading.group(2).strip())}</h{level}>")
+            idx += 1
             continue
 
         bullet = _BULLET.match(raw)
@@ -527,22 +597,67 @@ def markdown_to_html(markdown: str) -> str:
                 "ul" if bullet else "ol",
                 _render_inline(item.group(2).strip()),
             )
+            idx += 1
             continue
 
         if raw.lstrip().startswith(">"):
             flush_paragraph()
             close_lists()
             parts.append(f"<blockquote>{_render_inline(raw.lstrip()[1:].strip())}</blockquote>")
+            idx += 1
+            continue
+
+        table_headers = _parse_table_header(raw, lines[idx + 1]) if idx + 1 < len(lines) else None
+        if table_headers is not None:
+            flush_paragraph()
+            close_lists()
+            col_count = len(table_headers)
+            table_html = [
+                "<table><thead><tr>",
+                "".join(f"<th>{_render_inline(cell)}</th>" for cell in table_headers),
+                "</tr></thead>",
+            ]
+            body_rows: list[str] = []
+            j = idx + 2
+            while j < len(lines):
+                row_line = lines[j]
+                if (
+                    not row_line.strip()
+                    or _FENCE.match(row_line)
+                    or _HRULE.match(row_line)
+                    or _HEADING.match(row_line)
+                    or _BULLET.match(row_line)
+                    or _ORDERED.match(row_line)
+                    or row_line.lstrip().startswith(">")
+                    or "|" not in row_line
+                ):
+                    break
+                cells = _split_table_row(row_line)
+                if len(cells) < col_count:
+                    cells.extend([""] * (col_count - len(cells)))
+                elif len(cells) > col_count:
+                    cells = cells[:col_count]
+                body_rows.append("<tr>" + "".join(f"<td>{_render_inline(cell)}</td>" for cell in cells) + "</tr>")
+                j += 1
+            if body_rows:
+                table_html.append("<tbody>")
+                table_html.extend(body_rows)
+                table_html.append("</tbody>")
+            table_html.append("</table>")
+            parts.append("".join(table_html))
+            idx = j
             continue
 
         indent = len(raw) - len(raw.lstrip())
         if stack and indent > stack[-1][0]:
             # Continuation text belonging to the current list item.
             parts.append("<br>" + _render_inline(raw.strip()))
+            idx += 1
             continue
 
         close_lists()
         paragraph.append(raw.strip())
+        idx += 1
 
     if in_fence and fence:
         parts.append("<pre><code>" + html.escape("\n".join(fence), quote=False) + "</code></pre>")
@@ -845,7 +960,7 @@ def _section(body: str, heading_pattern: str) -> str:
     if not match:
         return ""
     cleaned = re.sub(r"<!--.*?-->", "", match.group(1), flags=re.DOTALL)
-    cleaned = re.sub(r"</?frozen-after-approval\b[^>]*>", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"</?(?:frozen-after-approval|intent-contract)\b[^>]*>", "", cleaned, flags=re.IGNORECASE)
     return cleaned.strip()
 
 
@@ -855,15 +970,24 @@ def _acceptance_criteria(text: str) -> str:
         return direct
 
     tasks = _section(text, r"Tasks\s*&\s*Acceptance")
-    if not tasks:
-        return ""
+    if tasks:
+        match = re.search(
+            r"^\*\*Acceptance Criteria:\*\*\s*\n(.*?)(?=^\*\*[^*\n]+:\*\*|\Z)",
+            tasks,
+            re.MULTILINE | re.DOTALL,
+        )
+        if match:
+            extracted = match.group(1).strip()
+            if extracted:
+                return extracted
 
-    match = re.search(
-        r"^\*\*Acceptance Criteria:\*\*\s*\n(.*?)(?=^\*\*[^*\n]+:\*\*|\Z)",
-        tasks,
-        re.MULTILINE | re.DOTALL,
-    )
-    return match.group(1).strip() if match else ""
+    requirements = _section(text, r"Requirements")
+    verification = _section(text, r"Verification")
+    if requirements and verification:
+        return f"{requirements}\n\n### Verification\n\n{verification}"
+    if requirements:
+        return requirements
+    return verification
 
 
 def _context_sections(text: str) -> str:
@@ -872,6 +996,7 @@ def _context_sections(text: str) -> str:
         ("Boundaries & Constraints", r"Boundaries\s*&\s*Constraints"),
         ("I/O & Edge-Case Matrix", r"I/O\s*&\s*Edge-Case Matrix"),
         ("Context", r"Context[^\n]*"),
+        ("Invariants & Boundaries", r"Invariants\s*&\s*Boundaries"),
     ):
         section = _section(text, heading_pattern)
         if section:
@@ -907,7 +1032,7 @@ def _story_from_text(
         )
 
     hint_match = _POINTS_HINT.search(text)
-    story_statement = _section(text, r"Story") or _section(text, r"Intent")
+    story_statement = _section(text, r"Story") or _section(text, r"Intent") or _section(text, r"Description")
     record_type = _frontmatter_value(raw_text, "type").strip().lower()
     ado_id, ado_url, ado_parent_id = _read_ado_frontmatter(raw_text)
 
@@ -952,7 +1077,7 @@ def _split_prior_builds(raw_text: str) -> tuple[str, list[tuple[str, str]]]:
 
 def _append_supplement(story: Story, raw_text: str, label: str, source: str) -> None:
     title = _frontmatter_value(raw_text, "title") or label
-    intent = _section(raw_text, r"Intent")
+    intent = _section(raw_text, r"Intent") or _section(raw_text, r"Story") or _section(raw_text, r"Description")
     context = _context_sections(raw_text)
     acceptance = _acceptance_criteria(raw_text)
 
@@ -1118,7 +1243,7 @@ def parse_standalone_file(
 
     acceptance = _acceptance_criteria(body)
     if not acceptance and sec_body:
-        acceptance = _acceptance_criteria(sec_body) or _section(sec_body, r"Requirements")
+        acceptance = _acceptance_criteria(sec_body)
 
     hint_match = _POINTS_HINT.search(body) or (_POINTS_HINT.search(sec_body) if sec_body else None)
 
@@ -1172,6 +1297,14 @@ def find_epic_folder(store: Path, epic: int, initiative: str = "") -> Path:
     return hits[0]
 
 
+_EPIC_LEAF_PREFIXES = ("story-", "bug-", "spike-")
+
+
+def _is_epic_leaf_file(path: Path) -> bool:
+    low = path.name.lower()
+    return low.endswith(".md") and not low.endswith("-plan.md") and low.startswith(_EPIC_LEAF_PREFIXES)
+
+
 def _collect_epic_folder_stories(folder: Path, epic: int, store: Path) -> list[Story]:
     tickets_dir = folder / "tickets"
     tickets_toml = tickets_dir / "tickets.toml"
@@ -1185,6 +1318,12 @@ def _collect_epic_folder_stories(folder: Path, epic: int, store: Path) -> list[S
         if ticket:
             plans[ticket] = path
 
+    leaves: dict[str, Path] = {}
+    for path in sorted(p for p in tickets_dir.glob("*.md") if p.is_file() and _is_epic_leaf_file(p)):
+        leaf_id = _frontmatter_value(path.read_text(encoding="utf-8").lstrip("\ufeff"), "id").strip().lower()
+        if leaf_id:
+            leaves[leaf_id] = path
+
     stories: list[Story] = []
     for entry in entries:
         number = str(entry["id"]).lower()
@@ -1192,6 +1331,13 @@ def _collect_epic_folder_stories(folder: Path, epic: int, store: Path) -> list[S
         plan = plans.get(number)
         if plan is not None:
             stories.append(parse_plan_file(plan, epic, number, title, store=store))
+            continue
+        leaf = leaves.get(number)
+        if leaf is not None:
+            raw_text = leaf.read_text(encoding="utf-8").replace("\r\n", "\n").lstrip("\ufeff")
+            story = _story_from_text(raw_text, epic, number, _relative_source(leaf, store), title)
+            story.record_path = leaf
+            stories.append(story)
             continue
         verify = str(entry.get("verify", "")).strip()
         stories.append(
@@ -1260,11 +1406,14 @@ def discover_all_items(store: Path, initiative: str = "") -> list[Story]:
     for epic_id, folder in sorted(epic_records, key=lambda pair: (pair[0], str(pair[1]))):
         items.extend(_collect_epic_folder_stories(folder, epic_id, store))
 
-    # 2. Standalone initiative plans (initiative-*/plan-*.md) and 3. Unplanned forged briefs
+    # 2. Standalone plans (initiative-*/plan-*.md and root plan-*.md) and 3. Unplanned forged briefs
     standalone_items: list[Story] = []
     forged_items: list[Story] = []
-    for init_dir in initiatives:
-        plan_paths = sorted(p for p in init_dir.glob("plan-*.md") if p.is_file())
+    precommitment_dirs = list(initiatives)
+    if not initiative:
+        precommitment_dirs.append(store)
+    for scan_dir in precommitment_dirs:
+        plan_paths = sorted(p for p in scan_dir.glob("plan-*.md") if p.is_file())
         plan_names_lower = [p.name.lower() for p in plan_paths]
 
         for plan_path in plan_paths:
@@ -1275,7 +1424,7 @@ def discover_all_items(store: Path, initiative: str = "") -> list[Story]:
                 parse_standalone_file(plan_path, kind="standalone", slug=slug, store=store)
             )
 
-        for forge_path in sorted(p for p in init_dir.glob("forge-*/forge-*.md") if p.is_file()):
+        for forge_path in sorted(p for p in scan_dir.glob("forge-*/forge-*.md") if p.is_file()):
             stem = forge_path.stem.lower()
             raw_slug = stem[len("forge-") :] if stem.startswith("forge-") else stem
             superseded = any(
@@ -1343,9 +1492,11 @@ def _resolve_file_path(raw: str, store: Path) -> Path:
 
 
 def _try_load_epic_plan_file(path: Path, store: Path) -> Story | None:
-    """If `path` is an epic ticket plan inside an initiative, load it with full epic metadata."""
+    """If `path` is an epic ticket plan or leaf file inside an initiative, load it with full epic metadata."""
     resolved = path.resolve()
-    if resolved.parent.name != "tickets" or not resolved.name.lower().endswith("-plan.md"):
+    is_plan = resolved.name.lower().endswith("-plan.md")
+    is_leaf = _is_epic_leaf_file(resolved)
+    if resolved.parent.name != "tickets" or not (is_plan or is_leaf):
         return None
     epic_folder = resolved.parent.parent
     tickets_root = epic_folder.parent
@@ -1363,8 +1514,8 @@ def _try_load_epic_plan_file(path: Path, store: Path) -> Story | None:
             break
     if epic_id is None:
         return None
-    raw_text = resolved.read_text(encoding="utf-8").lstrip("\ufeff")
-    ticket = _frontmatter_value(raw_text, "ticket").strip().lower()
+    raw_text = resolved.read_text(encoding="utf-8").replace("\r\n", "\n").lstrip("\ufeff")
+    ticket = _frontmatter_value(raw_text, "ticket" if is_plan else "id").strip().lower()
     if not ticket:
         return None
     fallback_title = ""
@@ -1375,7 +1526,19 @@ def _try_load_epic_plan_file(path: Path, store: Path) -> Story | None:
             if str(entry.get("id", "")).lower() == ticket:
                 fallback_title = str(entry.get("title", "")).strip()
                 break
-    return parse_plan_file(resolved, epic_id, ticket, fallback_title or resolved.stem, store=store)
+    if is_plan:
+        return parse_plan_file(resolved, epic_id, ticket, fallback_title or resolved.stem, store=store)
+    for plan_cand in sorted(resolved.parent.glob("*-plan.md")):
+        plan_ticket = _frontmatter_value(
+            plan_cand.read_text(encoding="utf-8").lstrip("\ufeff"), "ticket"
+        ).strip().lower()
+        if plan_ticket == ticket:
+            return parse_plan_file(plan_cand, epic_id, ticket, fallback_title or plan_cand.stem, store=store)
+    story = _story_from_text(
+        raw_text, epic_id, ticket, _relative_source(resolved, store), fallback_title or resolved.stem
+    )
+    story.record_path = resolved
+    return story
 
 
 def collect_file_items(file_args: Sequence[str], store: Path) -> list[Story]:
@@ -1420,6 +1583,10 @@ def collect_file_items(file_args: Sequence[str], store: Path) -> list[Story]:
 
         epic_story = _try_load_epic_plan_file(resolved, store)
         if epic_story is not None:
+            if epic_story.record_path is not None and epic_story.record_path != resolved:
+                if epic_story.record_path in seen_paths:
+                    continue
+                seen_paths.add(epic_story.record_path)
             stories.append(epic_story)
             continue
 
