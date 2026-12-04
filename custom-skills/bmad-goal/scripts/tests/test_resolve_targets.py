@@ -7,11 +7,14 @@
 
 from __future__ import annotations
 
+import io
+import json
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -434,10 +437,13 @@ class ResolveTargetsTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             proj = Path(tmp)
-            # Install real tickets.py + core helper scripts + minimal _bmad/config.toml
+            # Install real tickets.py + sibling frontmatter.py + core helper scripts + minimal _bmad/config.toml
             t_dst = proj / "_bmad" / "method" / "scripts" / "tickets.py"
             t_dst.parent.mkdir(parents=True)
             shutil.copy2(real_tickets, t_dst)
+            method_fm = real_tickets.parent / "frontmatter.py"
+            if method_fm.is_file():
+                shutil.copy2(method_fm, t_dst.parent / "frontmatter.py")
             scripts_dst = proj / "_bmad" / "scripts"
             scripts_dst.mkdir(parents=True)
             for helper in ("config_utils.py", "frontmatter.py"):
@@ -501,6 +507,344 @@ class ResolveTargetsTests(unittest.TestCase):
                 res = rt.resolve_targets(proj, ["2"], check_git=False)
             self.assertTrue(res["ok"], msg=res)
             self.assertEqual([i["ref"] for i in res["queue"]], ["2.1"])
+
+    def test_unmocked_tickets_py_v720_metadata_and_main_json(self) -> None:
+        repo_root = Path(__file__).resolve().parents[4]
+        real_tickets = repo_root / "upstream" / "skills" / "bmod-method" / "scripts" / "tickets.py"
+        bmad_scripts_src = repo_root / "upstream" / "skills" / "bmad" / "scripts"
+        real_config_utils = bmad_scripts_src / "config_utils.py"
+        if not real_tickets.is_file() or not real_config_utils.is_file():
+            self.skipTest("upstream tickets.py or config_utils.py not present")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp)
+            t_dst = proj / "_bmad" / "method" / "scripts" / "tickets.py"
+            t_dst.parent.mkdir(parents=True)
+            shutil.copy2(real_tickets, t_dst)
+            method_fm = real_tickets.parent / "frontmatter.py"
+            if method_fm.is_file():
+                shutil.copy2(method_fm, t_dst.parent / "frontmatter.py")
+            scripts_dst = proj / "_bmad" / "scripts"
+            scripts_dst.mkdir(parents=True)
+            for helper in ("config_utils.py", "frontmatter.py"):
+                src = bmad_scripts_src / helper
+                if src.is_file():
+                    shutil.copy2(src, scripts_dst / helper)
+            (proj / "_bmad" / "config.toml").write_text(
+                '[core]\nproject_name = "V720Test"\noutput_folder = "{project-root}/_bmad-output"\n',
+                encoding="utf-8",
+            )
+            (proj / "_bmad" / "custom").mkdir(parents=True)
+            (proj / "_bmad" / "custom" / "config.toml").write_text(
+                '[core]\nactive_initiative = "initiative-v720"\n',
+                encoding="utf-8",
+            )
+            (proj / "DESIGN.md").write_text("# Design\n", encoding="utf-8")
+            init_dir = proj / "_bmad-output" / "initiative-v720"
+            (init_dir / "tickets").mkdir(parents=True)
+            (init_dir / "initiative-v720.md").write_text(
+                "---\ntype: initiative\ntitle: V720\n---\n# V720\n",
+                encoding="utf-8",
+            )
+            (init_dir / "tickets" / "tickets.toml").write_text(
+                '[[epic]]\nid = 1\nslug = "epic-v720"\ntitle = "V720 Epic"\n',
+                encoding="utf-8",
+            )
+            e1 = init_dir / "tickets" / "epic-v720"
+            (e1 / "tickets").mkdir(parents=True)
+            (e1 / "epic-v720.md").write_text(
+                "---\ntype: epic\ntitle: V720 Epic\n---\n# V720 Epic\n",
+                encoding="utf-8",
+            )
+            (e1 / "tickets" / "tickets.toml").write_text(
+                '[[entry]]\nid = 1\ntype = "story"\ntitle = "Refined leaf"\n'
+                'covers = ["E01-REQ-01"]\nokrs = ["OKR-1"]\ninvariants = ["INV-1"]\n'
+                'context = ["{project-root}/DESIGN.md#tokens"]\n'
+                '[[entry]]\nid = 2\ntype = "story"\ntitle = "Inline v720 entry"\n'
+                'covers = ["E01-REQ-02"]\nokrs = ["OKR-2"]\ninvariants = ["INV-2"]\n'
+                'context = ["DESIGN.md"]\nverify = "inline verify passes"\n',
+                encoding="utf-8",
+            )
+            (e1 / "tickets" / "story-refined-leaf.md").write_text(
+                "---\n"
+                "id: 1\n"
+                "type: story\n"
+                "title: Refined leaf\n"
+                "covers:\n  - E01-REQ-01\n  - E01-REQ-03\n"
+                "okrs: ''\n"
+                "invariants:\n  - INV-1\n  - INV-9\n"
+                "context:\n  - '{project-root}/DESIGN.md#section'\n"
+                "---\n"
+                "# Refined leaf\n\nVerify: leaf verify passes\n",
+                encoding="utf-8",
+            )
+
+            buf = io.StringIO()
+            with (
+                mock.patch.object(
+                    rt,
+                    "resolve_core_config",
+                    return_value=((proj / "_bmad-output").resolve(), "initiative-v720"),
+                ),
+                mock.patch.object(rt, "resolve_workflow_customization", return_value=_default_workflow()),
+                redirect_stdout(buf),
+            ):
+                rc = rt.main(["--project-root", str(proj), "--skip-git-check", "1"])
+            self.assertEqual(rc, 0, msg=buf.getvalue())
+            payload = json.loads(buf.getvalue())
+            self.assertTrue(payload["ok"])
+            by_ref = {it["ref"]: it for it in payload["queue"]}
+
+            leaf = by_ref["1.1"]
+            self.assertEqual(leaf["covers"], ["E01-REQ-01", "E01-REQ-03"])
+            # Empty string okrs in leaf frontmatter falls back to tickets.toml entry okrs
+            self.assertEqual(leaf["okrs"], ["OKR-1"])
+            self.assertEqual(leaf["invariants"], ["INV-1", "INV-9"])
+            self.assertEqual(leaf["context"], ["DESIGN.md#section"])
+            self.assertEqual(leaf["verify"], "leaf verify passes")
+
+            inline = by_ref["1.2"]
+            self.assertEqual(inline["covers"], ["E01-REQ-02"])
+            self.assertEqual(inline["okrs"], ["OKR-2"])
+            self.assertEqual(inline["invariants"], ["INV-2"])
+            self.assertEqual(inline["context"], ["DESIGN.md"])
+            self.assertEqual(inline["verify"], "inline verify passes")
+
+    def test_v720_frontmatter_context_okrs_invariants_and_legacy_defaults(self) -> None:
+        out = self.root / "_bmad-output"
+        init_dir = out / "initiative-demo"
+        epic_api = init_dir / "tickets" / "epic-api"
+        tickets_dir = epic_api / "tickets"
+
+        # Context files at each resolution base: leaf.parent, epic_dir, initiative_dir, project_root
+        (tickets_dir / "local-notes.md").write_text("# Local notes\n", encoding="utf-8")
+        (init_dir / "DESIGN.md").write_text("# Design\n", encoding="utf-8")
+        (self.root / "contract.yaml").write_text("openapi: 3.1.0\n", encoding="utf-8")
+
+        (tickets_dir / "story-endpoint-scaffold.md").write_text(
+            "---\n"
+            "id: 1\n"
+            "type: story\n"
+            "title: Endpoint scaffold\n"
+            "context:\n"
+            "  - '  local-notes.md  '\n"
+            "  - arch-api.md\n"
+            "  - DESIGN.md\n"
+            "  - contract.yaml\n"
+            "  - missing/ref.md\n"
+            "  - https://example.com/spec\n"
+            "  - '   '\n"
+            "okrs:\n"
+            "  - OKR-1\n"
+            "  - '  OKR-2  '\n"
+            "  - ''\n"
+            "invariants:\n"
+            "  - INV-1\n"
+            "  - INV-3\n"
+            "---\n"
+            "# Endpoint scaffold\n\n"
+            "Verify: scaffold test passes\n",
+            encoding="utf-8",
+        )
+        # Legacy story file lacking v7.2.0 keys
+        (tickets_dir / "story-endpoint-handler.md").write_text(
+            "---\nid: 2\ntype: story\ntitle: Endpoint handler\n---\n# Endpoint handler\n",
+            encoding="utf-8",
+        )
+        # Backlog bug with v7.2.0 context/invariants (resolves against leaf.parent and project_root)
+        backlog = out / "backlog"
+        (backlog / "repro.log").write_text("boom\n", encoding="utf-8")
+        (backlog / "bug-login-crash.md").write_text(
+            "---\n"
+            "type: bug\n"
+            "title: Fix login crash\n"
+            "context:\n"
+            "  - repro.log\n"
+            "  - contract.yaml\n"
+            "  - unfound.md\n"
+            "okrs: []\n"
+            "invariants:\n"
+            "  - INV-2\n"
+            "---\n"
+            "# Fix login crash\n\n"
+            "Verify: login test passes\n",
+            encoding="utf-8",
+        )
+        # Standalone spec file with v7.2.0 metadata
+        (self.root / "docs" / "v720-spike.md").write_text(
+            "---\n"
+            "type: spike\n"
+            "title: Cache benchmark\n"
+            "context:\n"
+            "  - adhoc-spec.md\n"
+            "  - contract.yaml\n"
+            "okrs:\n"
+            "  - OKR-9\n"
+            "invariants: null\n"
+            "---\n"
+            "# Cache benchmark\n",
+            encoding="utf-8",
+        )
+
+        st = _make_fake_status()
+        st["tickets"][2]["file"] = "story-endpoint-scaffold.md"
+        st["tickets"][3]["file"] = "story-endpoint-handler.md"
+        # ticket 2.3 stays inline (file=None) to prove empty list defaults on inline entries
+
+        res = self._run(["2, bug-login-crash, docs/v720-spike.md, docs/adhoc-spec.md"], status=st)
+        self.assertTrue(res["ok"], msg=res)
+        by_ref = {item["ref"]: item for item in res["queue"]}
+
+        s1 = by_ref["2.1"]
+        self.assertEqual(
+            s1["context"],
+            [
+                "_bmad-output/initiative-demo/tickets/epic-api/tickets/local-notes.md",
+                "_bmad-output/initiative-demo/tickets/epic-api/arch-api.md",
+                "_bmad-output/initiative-demo/DESIGN.md",
+                "contract.yaml",
+                "missing/ref.md",
+                "https://example.com/spec",
+            ],
+        )
+        self.assertEqual(s1["okrs"], ["OKR-1", "OKR-2"])
+        self.assertEqual(s1["invariants"], ["INV-1", "INV-3"])
+        self.assertEqual(s1["companions"], ["_bmad-output/initiative-demo/tickets/epic-api/arch-api.md"])
+        self.assertEqual(s1["verify"], "scaffold test passes")
+
+        # Legacy story and inline entry both expose empty lists
+        for legacy_ref in ("2.2", "2.3", "docs/adhoc-spec.md"):
+            self.assertEqual(by_ref[legacy_ref]["context"], [], msg=legacy_ref)
+            self.assertEqual(by_ref[legacy_ref]["okrs"], [], msg=legacy_ref)
+            self.assertEqual(by_ref[legacy_ref]["invariants"], [], msg=legacy_ref)
+
+        bug = by_ref["bug-login-crash.md"]
+        self.assertEqual(
+            bug["context"],
+            ["_bmad-output/backlog/repro.log", "contract.yaml", "unfound.md"],
+        )
+        self.assertEqual(bug["okrs"], [])
+        self.assertEqual(bug["invariants"], ["INV-2"])
+
+        spike = by_ref["docs/v720-spike.md"]
+        self.assertEqual(spike["kind"], "spike")
+        self.assertEqual(spike["context"], ["docs/adhoc-spec.md", "contract.yaml"])
+        self.assertEqual(spike["okrs"], ["OKR-9"])
+        self.assertEqual(spike["invariants"], [])
+
+    def test_v720_malformed_frontmatter_fields_raise_resolve_error(self) -> None:
+        cases = [
+            ("context: not-a-list\n", "context"),
+            ("okrs: 123\n", "okrs"),
+            ("invariants:\n  - INV-1\n  - 42\n", "invariants"),
+            ("context:\n  - nested: value\n", "context"),
+        ]
+        for idx, (yaml_snippet, field) in enumerate(cases):
+            spec_path = self.root / "docs" / f"bad-v720-{idx}.md"
+            spec_path.write_text(f"---\ntype: story\ntitle: Bad {idx}\n{yaml_snippet}---\n# Bad\n", encoding="utf-8")
+            with self.assertRaises(rt.ResolveError) as ctx:
+                self._run([f"docs/bad-v720-{idx}.md"])
+            msg = str(ctx.exception)
+            self.assertIn(spec_path.name, msg)
+            self.assertIn(field, msg)
+
+        # Also verify malformed frontmatter on a tracked initiative story raises ResolveError
+        tickets_dir = self.root / "_bmad-output" / "initiative-demo" / "tickets" / "epic-api" / "tickets"
+        bad_story = tickets_dir / "story-bad.md"
+        bad_story.write_text("---\nid: 1\ntype: story\nokrs: OKR-1\n---\n# Bad story\n", encoding="utf-8")
+        st = _make_fake_status()
+        st["tickets"][2]["file"] = "story-bad.md"
+        with self.assertRaises(rt.ResolveError) as ctx:
+            self._run(["2.1"], status=st)
+        self.assertIn("story-bad.md", str(ctx.exception))
+        self.assertIn("okrs", str(ctx.exception))
+
+    def test_v720_context_normalization_precedence_empty_str_and_deferred_validation(self) -> None:
+        out = self.root / "_bmad-output"
+        init_dir = out / "initiative-demo"
+        epic_api = init_dir / "tickets" / "epic-api"
+        tickets_dir = epic_api / "tickets"
+
+        # Same filename at project_root AND leaf.parent -> project_root MUST win
+        (self.root / "shared.md").write_text("# Root shared\n", encoding="utf-8")
+        (tickets_dir / "shared.md").write_text("# Leaf shared\n", encoding="utf-8")
+        (self.root / "contract.yaml").write_text("openapi: 3.1.0\n", encoding="utf-8")
+
+        # Put entry-level fallbacks on 2.1 in tickets.toml
+        (tickets_dir / "tickets.toml").write_text(
+            '[[entry]]\nid = 1\ntitle = "Endpoint scaffold"\nverify = "dotnet test passes"\n'
+            'covers = ["E02-REQ-01"]\nokrs = ["OKR-10"]\ninvariants = ["INV-10"]\n'
+            'context = ["{project-root}/contract.yaml#v1"]\n'
+            '[[entry]]\nid = 2\ntitle = "Endpoint handler"\nverify = "handler test passes"\n'
+            '[[entry]]\nid = 3\ntitle = "Production rollout"\nverify = "health probe 200"\n',
+            encoding="utf-8",
+        )
+        # 2.1 leaf uses {project-root}/, #anchor, leading '/', project_root precedence, and "" fallback
+        (tickets_dir / "story-ctx.md").write_text(
+            "---\n"
+            "id: 1\n"
+            "type: story\n"
+            "covers: ''\n"
+            "okrs: ''\n"
+            "invariants: ''\n"
+            "context:\n"
+            "  - '{project-root}/contract.yaml#paths'\n"
+            "  - /contract.yaml\n"
+            "  - shared.md#top\n"
+            "  - https://example.com/doc#frag\n"
+            "---\n"
+            "# Ctx story\n",
+            encoding="utf-8",
+        )
+        # Untargeted 2.2 AND done 1.1 have malformed frontmatter -> MUST NOT break targeting 2.1 or a standalone spec!
+        (tickets_dir / "story-broken-untargeted.md").write_text(
+            "---\nid: 2\ntype: story\ncontext: not-a-list\nokrs: bad\n---\n# Broken\n",
+            encoding="utf-8",
+        )
+        epic_core_tickets = init_dir / "tickets" / "epic-core" / "tickets"
+        epic_core_tickets.mkdir(parents=True)
+        (epic_core_tickets / "story-done-bad.md").write_text(
+            "---\nid: 1\ntype: story\nokrs: not-a-list\n---\n# Done bad\n",
+            encoding="utf-8",
+        )
+
+        st = _make_fake_status()
+        st["tickets"][0]["file"] = "story-done-bad.md"
+        st["tickets"][2]["file"] = "story-ctx.md"
+        st["tickets"][3]["file"] = "story-broken-untargeted.md"
+
+        # Targeting 2.1 succeeds despite malformed 2.2 (untargeted) and 1.1 (done)
+        res = self._run(["2.1"], status=st)
+        self.assertTrue(res["ok"], msg=res)
+        item = res["queue"][0]
+        self.assertEqual(item["covers"], ["E02-REQ-01"])
+        self.assertEqual(item["okrs"], ["OKR-10"])
+        self.assertEqual(item["invariants"], ["INV-10"])
+        self.assertEqual(
+            item["context"],
+            [
+                "contract.yaml#paths",
+                "contract.yaml",
+                "shared.md#top",
+                "https://example.com/doc#frag",
+            ],
+        )
+
+        # Targeting done ticket 1.1 directly skips it cleanly without crashing on malformed frontmatter
+        res_done = self._run(["1.1"], status=st)
+        self.assertTrue(res_done["ok"], msg=res_done)
+        self.assertEqual(res_done["queue"], [])
+        self.assertEqual([s["ref"] for s in res_done["skipped"]], ["1.1"])
+
+        # Targeting an unrelated standalone spec file also succeeds
+        res_spec = self._run(["docs/adhoc-spec.md"], status=st)
+        self.assertTrue(res_spec["ok"], msg=res_spec)
+        self.assertEqual(res_spec["queue"][0]["covers"], [])
+
+        # Targeting the malformed 2.2 directly (with 2.1 as prereq) DOES raise ResolveError
+        with self.assertRaises(rt.ResolveError) as ctx:
+            self._run(["2.1, 2.2"], status=st)
+        self.assertIn("story-broken-untargeted.md", str(ctx.exception))
 
 
 if __name__ == "__main__":

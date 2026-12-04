@@ -16,7 +16,7 @@ Read `{project-root}/AGENTS.md` when present for repo build, architecture, and c
 uv run "{skill-root}/scripts/resolve_targets.py" --project-root "{project-root}" "<target>"
 ```
 
-Stop and report if `setup_required` is `true` (offer BMad setup via `bmad`) or `ok` is `false` (protected branch, invalid target, or `unmet_prerequisites`).
+Stop and report if `setup_required` is `true` (offer BMad setup via `bmad`) or `ok` is `false` (protected branch, invalid target, or `unmet_prerequisites`). `resolve_targets.py` also resolves v7.2.0 story/entry `context`, `okrs`, `invariants`, and `covers` lists onto each queued item (defaulting to `[]` when absent on legacy or inline items and halting with a clear error if a queued item has a malformed list field).
 
 Next, run `workflow.activation_steps_prepend` and load `workflow.persistent_facts` (`file:<path>` from `{project-root}`). Stop before editing if `git.dirty_files` has unexpected changes that could mix into the first commit, `git.branch` clearly names another epic than `queue` (confirm first), or `queue` is empty (list `skipped`). Once clear, run `workflow.activation_steps_append`.
 
@@ -24,7 +24,7 @@ Next, run `workflow.activation_steps_prepend` and load `workflow.persistent_fact
 
 For each item in `queue`, in order:
 
-1. **Build.** Invoke `bmad-build` with `--set workflow.review=<workflow.build_review>` (default `quick`) and without committing, passing `ref`, `epic_file`, `story_file` or `spec_file`, `verify`, and `companions`. Verify `verify` (or the spec) and `AGENTS.md` checks.
+1. **Build.** Invoke `bmad-build` with `--set workflow.review=<workflow.build_review>` (default `quick`) and without committing, passing `ref`, `epic_file`, `story_file` or `spec_file`, `verify`, `companions`, and any non-empty story-level `covers`, `context`, `okrs`, and `invariants`. Verify `verify` (or the spec) and `AGENTS.md` checks.
 2. **Review and fix.** Invoke `bmad-code-review` on the uncommitted diff. Fix actionable findings and re-run all applicable checks until green.
 3. **Update status.** Use `done` if `hitl` is `false` or `built` if `hitl` is `true` (leaving it in `review`):
    - When `mark_args` is non-null: `uv run "{project-root}/_bmad/method/scripts/tickets.py" --project-root "{project-root}" mark <mark_args...> <status>`.

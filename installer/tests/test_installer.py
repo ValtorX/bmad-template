@@ -118,6 +118,18 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("MIT License", upstream_license)
         self.assertIn("BMad Code, LLC", upstream_license)
         self.assertIn("TRADEMARK NOTICE:", upstream_license)
+        self.assertFalse((TEMPLATE_ROOT / "upstream" / "skills" / "bmad-founder-agent-advisor").exists())
+        self.assertFalse((TEMPLATE_ROOT / "upstream" / "skills" / "bmod-founder").exists())
+        upstream_skill_dirs = [p for p in (TEMPLATE_ROOT / "upstream" / "skills").iterdir() if p.is_dir()]
+        self.assertEqual(len(upstream_skill_dirs), 30)
+        for mod_rel in (
+            "bmod-core-tools/bmod.toml",
+            "bmod-method/bmod.toml",
+            "bmod-toolsmith/bmod.toml",
+            "bmad-creative-agent-director/bmod.toml",
+        ):
+            mod_cfg = tomllib.loads((TEMPLATE_ROOT / "upstream" / "skills" / mod_rel).read_text(encoding="utf-8"))
+            self.assertEqual(mod_cfg["bmod"]["version"], "7.2.0", msg=mod_rel)
 
     def test_maintain_check_catches_errors(self) -> None:
         with tempfile.TemporaryDirectory(prefix="bmad-test-maintain-") as tmp:
@@ -306,17 +318,70 @@ class InstallerTests(unittest.TestCase):
             self.assertIn("/.claude", exclude_text)
             self.assertNotIn("/.agents/", exclude_text)
 
-            # Skills installed + project skill preserved
+            # Skills installed + project skill preserved + founder module excluded
             self.assertTrue((proj / ".agents" / "skills" / "bmad" / "SKILL.md").is_file())
             self.assertTrue((proj / ".agents" / "skills" / "bmad-goal" / "SKILL.md").is_file())
             self.assertTrue((proj / ".agents" / "skills" / "azure-devops-sync" / "scripts" / "sync_stories_to_ado.py").is_file())
             self.assertTrue((custom_skill / "SKILL.md").is_file())
+            self.assertFalse((proj / ".agents" / "skills" / "bmad-founder-agent-advisor").exists())
+            self.assertFalse((proj / ".agents" / "skills" / "bmod-founder").exists())
 
-            # BMad setup.py ran and explicit --project-name took effect
+            # BMad setup.py ran, v7.2.0 scripts installed, and explicit --project-name took effect
             bmad_cfg = tomllib.loads((proj / "_bmad" / "config.toml").read_text(encoding="utf-8"))
             self.assertEqual(bmad_cfg["core"]["project_name"], "CustomNamedApp")
             self.assertTrue((proj / "_bmad" / "scripts" / "resolve_customization.py").is_file())
+            self.assertTrue((proj / "_bmad" / "scripts" / "detect_env.py").is_file())
             self.assertTrue((proj / "_bmad" / "method" / "scripts" / "tickets.py").is_file())
+            self.assertTrue((proj / "_bmad" / "method" / "scripts" / "spec_lint.py").is_file())
+            self.assertTrue((proj / "_bmad" / "method" / "scripts" / "frontmatter.py").is_file())
+
+            # Smoke-run v7.2.0 scripts
+            detect_proc = subprocess.run(
+                [sys.executable, str(proj / "_bmad" / "scripts" / "detect_env.py"), "--help"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(detect_proc.returncode, 0, msg=detect_proc.stdout + detect_proc.stderr)
+            trace_proc = subprocess.run(
+                [sys.executable, str(proj / "_bmad" / "method" / "scripts" / "tickets.py"), "trace", "--help"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(trace_proc.returncode, 0, msg=trace_proc.stdout + trace_proc.stderr)
+            uv_bin = shutil.which("uv")
+            self.assertIsNotNone(uv_bin, msg="uv is required to run PEP 723 BMad scripts")
+            lint_cmd_base = [
+                uv_bin,
+                "run",
+                "--no-project",
+                "--python",
+                "3.12",
+                "--with",
+                "pyyaml>=6.0.2,<7",
+                "python",
+                str(proj / "_bmad" / "method" / "scripts" / "spec_lint.py"),
+                "--help",
+            ]
+            lint_proc = subprocess.run(
+                [lint_cmd_base[0], lint_cmd_base[1], "--offline", *lint_cmd_base[2:]],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            if lint_proc.returncode != 0:
+                lint_proc = subprocess.run(
+                    lint_cmd_base,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    check=False,
+                )
+            self.assertEqual(lint_proc.returncode, 0, msg=lint_proc.stdout + lint_proc.stderr)
 
             # Project _bmad/custom/config.toml & *.user.toml untouched
             custom_cfg = tomllib.loads((proj / "_bmad" / "custom" / "config.toml").read_text(encoding="utf-8"))
@@ -350,12 +415,93 @@ class InstallerTests(unittest.TestCase):
             self.assertIn("file:_bmad/custom/policies/subagent-models.md", facts)
             self.assertIn("file:_bmad/custom/policies/no-deferred-work.md", facts)
 
+            # All inherited skill overrides pass resolve_customization.py --check cleanly on v7.2.0
+            inherited_overrides = sorted(
+                p.stem
+                for p in (TEMPLATE_ROOT / "customization" / "custom").glob("*.toml")
+                if p.name not in ("config.toml", "rules.toml") and not p.name.endswith(".user.toml")
+            )
+            self.assertEqual(len(inherited_overrides), 24)
+            render_targets: list[str] = []
+            for skill_name in inherited_overrides:
+                skill_dir = proj / ".agents" / "skills" / skill_name
+                chk = subprocess.run(
+                    [
+                        sys.executable,
+                        str(proj / "_bmad" / "scripts" / "resolve_customization.py"),
+                        "--project-root",
+                        str(proj),
+                        "--skill",
+                        str(skill_dir),
+                        "--check",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    check=False,
+                )
+                self.assertEqual(chk.returncode, 0, msg=f"{skill_name}: {chk.stdout}{chk.stderr}")
+                skill_md = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
+                if "render_skill.py" in skill_md:
+                    render_targets.append(str(skill_dir))
+
+            # Every render_skill.py-backed overridden skill renders cleanly and populates _bmad/render/
+            self.assertGreater(len(render_targets), 0)
+            batch_render = (
+                "import sys\n"
+                "from pathlib import Path\n"
+                "sys.path.insert(0, sys.argv[1])\n"
+                "import render_skill\n"
+                "assert render_skill.RENDERER_VERSION >= 2\n"
+                "root = Path(sys.argv[2])\n"
+                "for s in sys.argv[3:]:\n"
+                "    out = render_skill.render(root, Path(s))\n"
+                "    assert out.is_file() and out.read_text(encoding='utf-8').strip(), s\n"
+            )
+            render_cmd_base = [
+                uv_bin,
+                "run",
+                "--no-project",
+                "--python",
+                "3.12",
+                "--with",
+                "jinja2>=3.1",
+                "python",
+                "-c",
+                batch_render,
+                str(proj / "_bmad" / "scripts"),
+                str(proj),
+                *render_targets,
+            ]
+            render_proc = subprocess.run(
+                [render_cmd_base[0], render_cmd_base[1], "--offline", *render_cmd_base[2:]],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            if render_proc.returncode != 0:
+                render_proc = subprocess.run(
+                    render_cmd_base,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    check=False,
+                )
+            self.assertEqual(render_proc.returncode, 0, msg=render_proc.stdout + render_proc.stderr)
+            render_dir = proj / "_bmad" / "render"
+            self.assertTrue(
+                any(p.name != ".gitignore" for p in render_dir.iterdir()),
+                msg="Expected render_skill.py to populate _bmad/render/",
+            )
+
             # AGENTS.md has both bmad:context untouched and bmad-template managed block appended outside it
             agents_first = (proj / "AGENTS.md").read_text(encoding="utf-8")
             self.assertIn("<!-- bmad:context -->\nexisting context\n<!-- /bmad:context -->", agents_first)
             self.assertLess(agents_first.index("<!-- /bmad:context -->"), agents_first.index("<!-- bmad-template:start -->"))
 
             # Re-sync MUST be byte-identical (literal <!-- bmad-template:end --> in prose must not corrupt block!)
+            # and MUST clear stale render cache entries while keeping .gitignore
             res2 = run_installer(
                 str(proj),
                 "--non-interactive",
@@ -365,6 +511,12 @@ class InstallerTests(unittest.TestCase):
             )
             self.assertEqual(res2.returncode, 0, msg=res2.stdout + res2.stderr)
             self.assertEqual((proj / "AGENTS.md").read_text(encoding="utf-8"), agents_first)
+            self.assertTrue((render_dir / ".gitignore").is_file())
+            self.assertEqual(
+                [p.name for p in render_dir.iterdir() if p.name != ".gitignore"],
+                [],
+                msg="Expected re-sync to clear stale _bmad/render/ entries",
+            )
 
             # Doctor passes on healthy project
             doc = run_installer("doctor", str(proj), "--no-shim", "--registry", str(registry))
@@ -420,10 +572,25 @@ class InstallerTests(unittest.TestCase):
             self.assertIn("packages/", nested_status)
             shutil.rmtree(proj / "packages")
 
-            # Re-run without --mode remembers local mode and stays clean
+            # Verify v7.2.0 scripts installed & founder excluded in local mode, and render cache clears on re-sync
+            self.assertTrue((proj / "_bmad" / "scripts" / "detect_env.py").is_file())
+            self.assertTrue((proj / "_bmad" / "method" / "scripts" / "spec_lint.py").is_file())
+            self.assertTrue((proj / "_bmad" / "method" / "scripts" / "frontmatter.py").is_file())
+            self.assertFalse((proj / ".agents" / "skills" / "bmad-founder-agent-advisor").exists())
+            local_render_dir = proj / "_bmad" / "render"
+            local_render_dir.mkdir(parents=True, exist_ok=True)
+            (local_render_dir / "stale-local-cache.md").write_text("stale\n", encoding="utf-8")
+
+            # Re-run without --mode remembers local mode, clears stale render cache, and stays clean
             res2 = run_installer(str(proj), "--non-interactive", "--no-shim", "--registry", str(registry))
             self.assertEqual(res2.returncode, 0, msg=res2.stdout + res2.stderr)
             self.assertEqual(run_git(proj, "status", "--porcelain").stdout.strip(), "")
+            self.assertTrue((local_render_dir / ".gitignore").is_file())
+            self.assertEqual(
+                [p.name for p in local_render_dir.iterdir() if p.name != ".gitignore"],
+                [],
+                msg="Expected local-mode re-sync to clear stale _bmad/render/ entries",
+            )
 
             # Uninstall in local mode cleans _bmad runtime artifacts & AGENTS.md, keeping git status spotless
             un = run_installer("uninstall", str(proj), "--no-shim", "--registry", str(registry))
@@ -569,10 +736,10 @@ class InstallerTests(unittest.TestCase):
                 b"\xef\xbb\xbf"
                 b'[workflow]\npersistent_facts = [\n  "file:_bmad/custom/policies/subagent-models.md",\n  "Project-specific rule: always run smoke tests.",\n]\n'
             )
-            # Project-only override for a skill without an inherited default
+            # Project-only override layered onto bmad-agent-dev.toml
             (custom_dir / "project").mkdir(parents=True)
             (custom_dir / "project" / "bmad-agent-dev.toml").write_text(
-                '[agent]\nnotes = "Use strict typing"\n',
+                '[agent]\ncommunication_style = "Use strict typing"\n',
                 encoding="utf-8",
             )
             (proj / "_bmad-output").mkdir()
@@ -600,7 +767,30 @@ class InstallerTests(unittest.TestCase):
 
             # Project-only override was applied to _bmad/custom/bmad-agent-dev.toml
             dev_override = tomllib.loads((custom_dir / "bmad-agent-dev.toml").read_text(encoding="utf-8"))
-            self.assertEqual(dev_override["agent"]["notes"], "Use strict typing")
+            self.assertEqual(dev_override["agent"]["communication_style"], "Use strict typing")
+
+            # Merged overrides pass v7.2.0 resolve_customization.py --check cleanly
+            for merged_skill in ("bmad-build", "bmad-agent-dev"):
+                merged_chk = subprocess.run(
+                    [
+                        sys.executable,
+                        str(proj / "_bmad" / "scripts" / "resolve_customization.py"),
+                        "--project-root",
+                        str(proj),
+                        "--skill",
+                        str(proj / ".agents" / "skills" / merged_skill),
+                        "--check",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    check=False,
+                )
+                self.assertEqual(
+                    merged_chk.returncode,
+                    0,
+                    msg=f"{merged_skill}: {merged_chk.stdout}{merged_chk.stderr}",
+                )
 
             # uninstall restores project override, removes managed-only AGENTS.md, cleans exclude & state & registry
             un = run_installer("uninstall", str(proj), "--no-shim", "--registry", str(registry))
