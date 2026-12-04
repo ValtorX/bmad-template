@@ -560,9 +560,11 @@ class ResolveTargetsTests(unittest.TestCase):
                 '[[entry]]\nid = 1\ntype = "story"\ntitle = "Refined leaf"\n'
                 'covers = ["E01-REQ-01"]\nokrs = ["OKR-1"]\ninvariants = ["INV-1"]\n'
                 'context = ["{project-root}/DESIGN.md#tokens"]\n'
-                '[[entry]]\nid = 2\ntype = "story"\ntitle = "Inline v720 entry"\n'
+                '[[entry]]\nid = "02"\ntype = "story"\ntitle = "Inline v720 entry"\n'
                 'covers = ["E01-REQ-02"]\nokrs = ["OKR-2"]\ninvariants = ["INV-2"]\n'
-                'context = ["DESIGN.md"]\nverify = "inline verify passes"\n',
+                'context = ["DESIGN.md"]\nverify = "inline verify passes"\n'
+                '[[entry]]\nid = 3\ntype = "story"\ntitle = "Untargeted malformed toml entry"\n'
+                'okrs = [123]\n',
                 encoding="utf-8",
             )
             (e1 / "tickets" / "story-refined-leaf.md").write_text(
@@ -589,7 +591,7 @@ class ResolveTargetsTests(unittest.TestCase):
                 mock.patch.object(rt, "resolve_workflow_customization", return_value=_default_workflow()),
                 redirect_stdout(buf),
             ):
-                rc = rt.main(["--project-root", str(proj), "--skip-git-check", "1"])
+                rc = rt.main(["--project-root", str(proj), "--skip-git-check", "1.1, 1.2"])
             self.assertEqual(rc, 0, msg=buf.getvalue())
             payload = json.loads(buf.getvalue())
             self.assertTrue(payload["ok"])
@@ -603,12 +605,28 @@ class ResolveTargetsTests(unittest.TestCase):
             self.assertEqual(leaf["context"], ["DESIGN.md#section"])
             self.assertEqual(leaf["verify"], "leaf verify passes")
 
+            # Zero-padded digit-only entry id = "02" normalizes to "2" and retains its metadata
             inline = by_ref["1.2"]
             self.assertEqual(inline["covers"], ["E01-REQ-02"])
             self.assertEqual(inline["okrs"], ["OKR-2"])
             self.assertEqual(inline["invariants"], ["INV-2"])
             self.assertEqual(inline["context"], ["DESIGN.md"])
             self.assertEqual(inline["verify"], "inline verify passes")
+
+            # Targeting malformed entry 1.3 directly raises ResolveError via deferred hydration
+            buf_bad = io.StringIO()
+            with (
+                mock.patch.object(
+                    rt,
+                    "resolve_core_config",
+                    return_value=((proj / "_bmad-output").resolve(), "initiative-v720"),
+                ),
+                mock.patch.object(rt, "resolve_workflow_customization", return_value=_default_workflow()),
+                redirect_stdout(buf_bad),
+            ):
+                rc_bad = rt.main(["--project-root", str(proj), "--skip-git-check", "1.3"])
+            self.assertEqual(rc_bad, 1, msg=buf_bad.getvalue())
+            self.assertIn("okrs", buf_bad.getvalue())
 
     def test_v720_frontmatter_context_okrs_invariants_and_legacy_defaults(self) -> None:
         out = self.root / "_bmad-output"
@@ -796,7 +814,9 @@ class ResolveTargetsTests(unittest.TestCase):
             "# Ctx story\n",
             encoding="utf-8",
         )
-        # Untargeted 2.2 AND done 1.1 have malformed frontmatter -> MUST NOT break targeting 2.1 or a standalone spec!
+        # Untargeted 2.2 AND done 1.1 have malformed frontmatter -> resolve_targets itself defers
+        # hydration to queued items so it never adds eager failures beyond upstream tickets.py status.
+        # (Unmocked tickets.py deferred hydration on malformed tickets.toml entries is tested above.)
         (tickets_dir / "story-broken-untargeted.md").write_text(
             "---\nid: 2\ntype: story\ncontext: not-a-list\nokrs: bad\n---\n# Broken\n",
             encoding="utf-8",

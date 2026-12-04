@@ -1719,6 +1719,15 @@ class SyncStoriesToAdoTests(unittest.TestCase):
         self.assertIn("<ul><li>Parent bullet</li></ul><table><thead><tr><th>K</th><th>V</th></tr></thead>", html_ind)
         self.assertIn("<h4>Next Heading</h4>", html_ind)
 
+        # Escaped backticks in table header/body cells must not open a code span across the column delimiter
+        escaped_ticks_table = "| \\` | \\` |\n| --- | --- |\n| \\`left | right\\` |\n"
+        html_esc = ado.markdown_to_html(escaped_ticks_table)
+        self.assertEqual(
+            html_esc,
+            "<table><thead><tr><th>\\`</th><th>\\`</th></tr></thead>"
+            "<tbody><tr><td>\\`left</td><td>right\\`</td></tr></tbody></table>",
+        )
+
         # 2. Pipe-containing bullet terminates table cleanly
         bullet_term = "| A | B |\n| - | - |\n| 1 | 2 |\n- bullet | with pipe\n"
         html_bt = ado.markdown_to_html(bullet_term)

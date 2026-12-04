@@ -376,6 +376,11 @@ def _override_str_list_field(
     return _validate_str_list_field(fm, field, source_name)
 
 
+def _norm_entry_id(raw: Any) -> str:
+    key = str(raw).strip().lower()
+    return str(int(key)) if key.isdigit() else key
+
+
 def load_epic_entry_map(epic_dir: Path | None) -> tuple[dict[str, dict[str, Any]], str]:
     if not epic_dir:
         return {}, "tickets.toml"
@@ -389,7 +394,7 @@ def load_epic_entry_map(epic_dir: Path | None) -> tuple[dict[str, dict[str, Any]
     out: dict[str, dict[str, Any]] = {}
     for row in data.get("entry") or []:
         if isinstance(row, dict) and row.get("id") is not None:
-            out[str(row["id"]).lower()] = row
+            out[_norm_entry_id(row["id"])] = row
     return out, toml_path.name
 
 
@@ -630,7 +635,7 @@ def make_tracked_item(
                 story_file = rel_posix(sf, project_root)
                 leaf_path = sf
         local_id = str(ticket["id"]) if ticket.get("id") is not None else str(ticket.get("file", ""))
-        entry_row = meta["entry_map"].get(local_id.lower())
+        entry_row = meta["entry_map"].get(_norm_entry_id(local_id))
         tickets_sub = (meta["epic_dir"] / "tickets") if meta["epic_dir"] else None
         context_bases: tuple[Path | None, ...] = (
             (project_root, leaf_path.parent, meta["epic_dir"], initiative_dir)

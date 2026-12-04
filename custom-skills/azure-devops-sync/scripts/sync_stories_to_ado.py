@@ -469,6 +469,12 @@ def _split_table_row(line: str) -> list[str]:
                     buf.clear()
                 i = bs_end + 1
                 continue
+            if bs_end < len(s) and s[bs_end] == "`" and bs_count % 2 == 1:
+                # Odd backslashes escape the following backtick so it does not open a code span.
+                buf.append("\\" * bs_count)
+                buf.append("`")
+                i = bs_end + 1
+                continue
             buf.append("\\" * bs_count)
             i = bs_end
             continue
