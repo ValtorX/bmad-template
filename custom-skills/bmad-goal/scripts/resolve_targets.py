@@ -986,6 +986,15 @@ def resolve_targets(
                 add_item(it)
             continue
 
+        # 3b. Bare token (no path separator and no .md suffix): check tracked leaves
+        # (active container before backlog) ahead of implicit backlog/*.md expansion.
+        is_bare_token = not is_md_name and "/" not in token and "\\" not in token
+        if is_bare_token:
+            leaf = match_tracked_leaf(token)
+            if leaf is not None:
+                add_item(leaf)
+                continue
+
         # 4. Existing markdown file path (tracked epic, tracked leaf, or standalone spec/bug)
         md_path = resolve_existing_md_path(token, project_root, output_folder, backlog_dir)
         if md_path is not None:

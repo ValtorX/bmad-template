@@ -981,23 +981,30 @@ class ResolveTargetsTests(unittest.TestCase):
                 "# First standalone story\n\nVerify: leaf first passes\n",
                 encoding="utf-8",
             )
-            # Inline backlog entry with id = 1 must NOT shadow active standalone epic's story 1
+            # Both inline backlog id = 1 and an actual backlog/1.md file must NOT shadow bare "1",
+            # while explicit "backlog/1.md" still targets that file directly
             backlog_dir = proj / "_bmad-output" / "backlog"
             backlog_dir.mkdir(parents=True)
             (backlog_dir / "tickets.toml").write_text(
                 '[[entry]]\nid = 1\ntype = "bug"\ntitle = "Backlog entry one"\n', encoding="utf-8"
+            )
+            (backlog_dir / "1.md").write_text(
+                "---\ntype: bug\ntitle: Shadowing backlog file\n---\n# Shadowing backlog file\n", encoding="utf-8"
             )
 
             with mock.patch.object(rt, "resolve_workflow_customization", return_value=_default_workflow()):
                 res_epic = rt.resolve_targets(proj, ["epic-standalone"], check_git=False)
                 res_md = rt.resolve_targets(proj, ["_bmad-output/epic-standalone/epic-standalone.md"], check_git=False)
                 res_one = rt.resolve_targets(proj, ["1"], check_git=False)
+                res_explicit_backlog_md = rt.resolve_targets(proj, ["backlog/1.md"], check_git=False)
                 res_blocked = rt.resolve_targets(proj, ["2"], check_git=False)
 
             self.assertTrue(res_epic["ok"], msg=res_epic)
             self.assertEqual(res_epic["initiative"], "epic-standalone")
             self.assertEqual([i["ref"] for i in res_epic["queue"]], ["1", "2"])
             self.assertEqual([i["ref"] for i in res_md["queue"]], ["1", "2"])
+            self.assertTrue(res_explicit_backlog_md["ok"], msg=res_explicit_backlog_md)
+            self.assertEqual(res_explicit_backlog_md["queue"][0]["spec_file"], "_bmad-output/backlog/1.md")
 
             self.assertTrue(res_one["ok"], msg=res_one)
             item1 = res_one["queue"][0]
