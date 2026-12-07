@@ -129,7 +129,7 @@ class InstallerTests(unittest.TestCase):
             "bmad-creative-agent-director/bmod.toml",
         ):
             mod_cfg = tomllib.loads((TEMPLATE_ROOT / "upstream" / "skills" / mod_rel).read_text(encoding="utf-8"))
-            self.assertEqual(mod_cfg["bmod"]["version"], "7.2.0", msg=mod_rel)
+            self.assertEqual(mod_cfg["bmod"]["version"], "7.2.1", msg=mod_rel)
 
     def test_maintain_check_catches_errors(self) -> None:
         with tempfile.TemporaryDirectory(prefix="bmad-test-maintain-") as tmp:
