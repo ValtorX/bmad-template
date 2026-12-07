@@ -42,6 +42,7 @@ RANGE_RE = re.compile(
 CROSS_REF_RE = re.compile(r"^([0-9A-Za-z]+)\.([0-9A-Za-z]+)$")
 HEADING_RE = re.compile(r"^#\s+(.+?)\s*$", re.M)
 VERIFY_LINE_RE = re.compile(r"^[ \t]*Verify:[ \t]*(.+?)\s*$", re.M)
+CONTAINER_DIR_RE = re.compile(r"^(?:program|initiative|epic)-[^/\\]+$")
 
 SPEC_STATE_OF = {
     "": "planned",
@@ -538,13 +539,29 @@ def _hydrate_item(item: dict[str, Any], project_root: Path) -> None:
     item["covers"] = covers
 
 
+def find_sole_top_level_container(output_folder: Path) -> str | None:
+    """Mirror BMad v7.2.1 tickets.py sole-container fallback when core.active_initiative is unset."""
+    if not output_folder.is_dir():
+        return None
+    containers = [
+        entry.name
+        for entry in sorted(output_folder.iterdir(), key=lambda p: p.name)
+        if entry.is_dir() and CONTAINER_DIR_RE.match(entry.name) and (entry / f"{entry.name}.md").is_file()
+    ]
+    return containers[0] if len(containers) == 1 else None
+
+
 def resolve_epic_metadata(
     epic_slug: str, initiative_dir: Path | None, project_root: Path
 ) -> dict[str, Any]:
     if not initiative_dir:
         return {"epic_dir": None, "epic_file": None, "companions": [], "entry_map": {}, "toml_name": "tickets.toml"}
-    epic_dir = initiative_dir / "tickets" / epic_slug
-    epic_file = epic_dir / f"{epic_slug}.md"
+    epic_dir = (
+        initiative_dir
+        if (not epic_slug or initiative_dir.name == epic_slug)
+        else (initiative_dir / "tickets" / epic_slug)
+    )
+    epic_file = epic_dir / f"{epic_dir.name}.md"
     entry_map, toml_name = load_epic_entry_map(epic_dir if epic_dir.is_dir() else None)
     if not epic_file.is_file():
         return {
@@ -623,7 +640,7 @@ def make_tracked_item(
     project_root: Path,
 ) -> dict[str, Any]:
     if source == "initiative":
-        epic_slug = str(ticket.get("epic", ""))
+        epic_slug = str(ticket.get("epic") or (initiative_dir.name if initiative_dir else ""))
         if epic_slug not in epic_meta_cache:
             epic_meta_cache[epic_slug] = resolve_epic_metadata(epic_slug, initiative_dir, project_root)
         meta = epic_meta_cache[epic_slug]
@@ -790,12 +807,15 @@ def resolve_targets(
 
     initiative_name: str | None = None
     initiative_dir: Path | None = None
+    is_parent_container = False
     initiative_epics: list[dict[str, Any]] = []
     initiative_tickets: list[dict[str, Any]] = []
     backlog_tickets: list[dict[str, Any]] = []
 
+    effective_initiative = configured_initiative or find_sole_top_level_container(output_folder)
+
     if has_tickets_script:
-        if configured_initiative:
+        if effective_initiative:
             status_data = run_tickets_status(tickets_script, project_root)
             if status_data.get("problems"):
                 raise ResolveError(f"Ticket tree has problems: {status_data['problems']}")
@@ -804,6 +824,7 @@ def resolve_targets(
                 cand_init = (output_folder / initiative_name).resolve()
                 if cand_init.is_dir():
                     initiative_dir = cand_init
+            is_parent_container = isinstance(status_data.get("initiatives"), list)
             initiative_epics = list(status_data.get("epics") or [])
             initiative_tickets = list(status_data.get("tickets") or [])
             backlog_block = status_data.get("backlog")
@@ -842,6 +863,14 @@ def resolve_targets(
         epic_status_by_slug[slug] = str(ep.get("status") or "").strip().lower()
         if ep.get("id") is not None:
             epic_id_to_slug[str(ep["id"]).lower()] = slug
+    if not is_parent_container and not initiative_epics and initiative_name:
+        epic_slug_lower_to_slug.setdefault(initiative_name.lower(), initiative_name)
+
+    parent_container_md_abs: str | None = None
+    if is_parent_container and initiative_dir is not None:
+        parent_md = initiative_dir / f"{initiative_dir.name}.md"
+        if parent_md.is_file():
+            parent_container_md_abs = str(parent_md.resolve()).lower()
 
     items_by_epic: dict[str, list[dict[str, Any]]] = {}
     init_by_ref: dict[str, dict[str, Any]] = {}
@@ -873,8 +902,8 @@ def resolve_targets(
         low = token.lower()
         stem_low = low[:-3] if low.endswith(".md") else low
         pools = (
-            (all_backlog_items, backlog_tickets),
             (all_init_items, initiative_tickets),
+            (all_backlog_items, backlog_tickets),
         )
         matches: list[dict[str, Any]] = []
         for items, raw_rows in pools:
@@ -957,10 +986,24 @@ def resolve_targets(
                 add_item(it)
             continue
 
+        # 3b. Bare token (no path separator and no .md suffix): check tracked leaves
+        # (active container before backlog) ahead of implicit backlog/*.md expansion.
+        is_bare_token = not is_md_name and "/" not in token and "\\" not in token
+        if is_bare_token:
+            leaf = match_tracked_leaf(token)
+            if leaf is not None:
+                add_item(leaf)
+                continue
+
         # 4. Existing markdown file path (tracked epic, tracked leaf, or standalone spec/bug)
         md_path = resolve_existing_md_path(token, project_root, output_folder, backlog_dir)
         if md_path is not None:
             abs_key = str(md_path.resolve()).lower()
+            if parent_container_md_abs is not None and abs_key == parent_container_md_abs:
+                raise ResolveError(
+                    f"Target {token!r} is a program container ({initiative_name}); "
+                    "set core.active_initiative to one of its child initiatives before running bmad-goal."
+                )
             if abs_key in epic_by_abs_file:
                 slug = epic_by_abs_file[abs_key]
                 ep_items = items_by_epic.get(slug, [])
@@ -995,10 +1038,18 @@ def resolve_targets(
                 setup_required=True,
             )
 
+        if is_parent_container and initiative_name and (
+            token.lower() == initiative_name.lower() or (m_cross and m_cross.group(1).isdigit())
+        ):
+            raise ResolveError(
+                f"Active container {initiative_name!r} is a program container; "
+                "set core.active_initiative to one of its child initiatives before targeting its stories."
+            )
+
         if m_cross and m_cross.group(1).isdigit():
             raise ResolveError(f"Story/ticket {token!r} not found in the active initiative.")
 
-        hint = " (no core.active_initiative configured)" if not configured_initiative and not all_init_items else ""
+        hint = " (no core.active_initiative configured)" if not effective_initiative else ""
         raise ResolveError(
             f"Could not resolve target {token!r} to an epic, story ref, backlog ticket, or markdown spec file{hint}."
         )
@@ -1096,7 +1147,12 @@ def resolve_targets(
             dep_item: dict[str, Any] | None = None
             dep_label = dep_str
             if item["_source"] == "initiative":
-                if isinstance(raw_dep, int) or ("." not in dep_str and not dep_str.lower().startswith("epic-")):
+                if "/" in dep_str:
+                    dep_folder, dep_local = dep_str.split("/", 1)
+                    dep_item = init_by_epic_local.get((dep_folder, dep_local.lower()))
+                    if dep_item:
+                        dep_label = dep_item["ref"]
+                elif isinstance(raw_dep, int) or ("." not in dep_str and not dep_str.lower().startswith("epic-")):
                     dep_item = init_by_epic_local.get((item["_epic"], dep_str.lower()))
                     if dep_item:
                         dep_label = dep_item["ref"]

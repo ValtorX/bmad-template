@@ -16,7 +16,7 @@ Read `{project-root}/AGENTS.md` when present for repo build, architecture, and c
 uv run "{skill-root}/scripts/resolve_targets.py" --project-root "{project-root}" "<target>"
 ```
 
-Stop and report if `setup_required` is `true` (offer BMad setup via `bmad`) or `ok` is `false` (protected branch, invalid target, or `unmet_prerequisites`). `resolve_targets.py` also resolves v7.2.0 story/entry `context`, `okrs`, `invariants`, and `covers` lists onto each queued item (defaulting to `[]` when absent on legacy or inline items and halting with a clear error if a queued item has a malformed list field).
+Stop and report if `setup_required` is `true` (offer BMad setup via `bmad`) or `ok` is `false` (protected branch, invalid target, or `unmet_prerequisites`). When `core.active_initiative` is unset, `resolve_targets.py` mirrors BMad v7.2.1 `tickets.py`'s automatic sole-container fallback when `{output_folder}` holds exactly one top-level `program-*`, `initiative-*`, or `epic-*` container. It also resolves v7.2.0 story/entry `context`, `okrs`, `invariants`, and `covers` lists onto each queued item (defaulting to `[]` when absent on legacy or inline items and halting with a clear error if a queued item has a malformed list field).
 
 Next, run `workflow.activation_steps_prepend` and load `workflow.persistent_facts` (`file:<path>` from `{project-root}`). Stop before editing if `git.dirty_files` has unexpected changes that could mix into the first commit, `git.branch` clearly names another epic than `queue` (confirm first), or `queue` is empty (list `skipped`). Once clear, run `workflow.activation_steps_append`.
 

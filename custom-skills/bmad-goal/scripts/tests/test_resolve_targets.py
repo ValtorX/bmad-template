@@ -866,6 +866,231 @@ class ResolveTargetsTests(unittest.TestCase):
             self._run(["2.1, 2.2"], status=st)
         self.assertIn("story-broken-untargeted.md", str(ctx.exception))
 
+    def test_unmocked_tickets_py_v721_sole_container_fallback_and_multi_container_backlog(self) -> None:
+        repo_root = Path(__file__).resolve().parents[4]
+        real_tickets = repo_root / "upstream" / "skills" / "bmod-method" / "scripts" / "tickets.py"
+        bmad_scripts_src = repo_root / "upstream" / "skills" / "bmad" / "scripts"
+        real_config_utils = bmad_scripts_src / "config_utils.py"
+        if not real_tickets.is_file() or not real_config_utils.is_file():
+            self.skipTest("upstream tickets.py or config_utils.py not present")
+
+        def _install_real_tickets(proj: Path) -> None:
+            t_dst = proj / "_bmad" / "method" / "scripts" / "tickets.py"
+            t_dst.parent.mkdir(parents=True)
+            shutil.copy2(real_tickets, t_dst)
+            method_fm = real_tickets.parent / "frontmatter.py"
+            if method_fm.is_file():
+                shutil.copy2(method_fm, t_dst.parent / "frontmatter.py")
+            scripts_dst = proj / "_bmad" / "scripts"
+            scripts_dst.mkdir(parents=True)
+            for helper in ("config_utils.py", "frontmatter.py", "resolve_config.py"):
+                src = bmad_scripts_src / helper
+                if src.is_file():
+                    shutil.copy2(src, scripts_dst / helper)
+            (proj / "_bmad" / "config.toml").write_text(
+                '[core]\nproject_name = "V721Test"\noutput_folder = "{project-root}/_bmad-output"\n',
+                encoding="utf-8",
+            )
+            (proj / "_bmad" / "custom").mkdir(parents=True)
+            # active_initiative intentionally unset
+            (proj / "_bmad" / "custom" / "config.toml").write_text("[core]\n", encoding="utf-8")
+
+        # 1. Zero containers -> backlog works cleanly with unmocked resolve_core_config
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp)
+            _install_real_tickets(proj)
+            backlog_dir = proj / "_bmad-output" / "backlog"
+            backlog_dir.mkdir(parents=True)
+            (backlog_dir / "bug-zero.md").write_text(
+                "---\ntype: bug\ntitle: Zero container bug\n---\n# Zero container bug\n", encoding="utf-8"
+            )
+            with mock.patch.object(rt, "resolve_workflow_customization", return_value=_default_workflow()):
+                res_zero = rt.resolve_targets(proj, ["bug-zero"], check_git=False)
+            self.assertTrue(res_zero["ok"], msg=res_zero)
+            self.assertIsNone(res_zero["initiative"])
+            self.assertEqual([i["ref"] for i in res_zero["queue"]], ["bug-zero.md"])
+
+        # 2. Sole top-level initiative container auto-selected (ignoring incomplete dir without <name>.md)
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp)
+            _install_real_tickets(proj)
+            (proj / "_bmad-output" / "epic-incomplete").mkdir(parents=True)
+            init_dir = proj / "_bmad-output" / "initiative-solo"
+            (init_dir / "tickets").mkdir(parents=True)
+            (init_dir / "initiative-solo.md").write_text(
+                "---\ntype: initiative\ntitle: Solo\n---\n# Solo\n", encoding="utf-8"
+            )
+            (init_dir / "tickets" / "tickets.toml").write_text(
+                '[[epic]]\nid = 1\nslug = "epic-one"\ntitle = "Epic One"\n', encoding="utf-8"
+            )
+            e1 = init_dir / "tickets" / "epic-one"
+            (e1 / "tickets").mkdir(parents=True)
+            (e1 / "epic-one.md").write_text("---\ntype: epic\ntitle: Epic One\n---\n# Epic One\n", encoding="utf-8")
+            (e1 / "tickets" / "tickets.toml").write_text(
+                '[[entry]]\nid = 1\ntype = "story"\ntitle = "Solo story"\nverify = "solo passes"\n',
+                encoding="utf-8",
+            )
+            backlog_dir = proj / "_bmad-output" / "backlog"
+            backlog_dir.mkdir(parents=True)
+            (backlog_dir / "bug-fallback.md").write_text(
+                "---\ntype: bug\ntitle: Fallback bug\n---\n# Fallback bug\n", encoding="utf-8"
+            )
+
+            with mock.patch.object(rt, "resolve_workflow_customization", return_value=_default_workflow()):
+                res = rt.resolve_targets(proj, ["1.1"], check_git=False)
+                res_backlog = rt.resolve_targets(proj, ["bug-fallback"], check_git=False)
+            self.assertTrue(res["ok"], msg=res)
+            self.assertEqual(res["initiative"], "initiative-solo")
+            self.assertEqual([i["ref"] for i in res["queue"]], ["1.1"])
+            self.assertEqual(res["queue"][0]["verify"], "solo passes")
+            self.assertTrue(res_backlog["ok"], msg=res_backlog)
+            self.assertEqual([i["ref"] for i in res_backlog["queue"]], ["bug-fallback.md"])
+
+            # Adding a second valid top-level container disables sole-container fallback; backlog still works
+            init2 = proj / "_bmad-output" / "initiative-two"
+            init2.mkdir(parents=True)
+            (init2 / "initiative-two.md").write_text(
+                "---\ntype: initiative\ntitle: Two\n---\n# Two\n", encoding="utf-8"
+            )
+            with mock.patch.object(rt, "resolve_workflow_customization", return_value=_default_workflow()):
+                res_multi = rt.resolve_targets(proj, ["bug-fallback"], check_git=False)
+            self.assertTrue(res_multi["ok"], msg=res_multi)
+            self.assertIsNone(res_multi["initiative"])
+            self.assertEqual([i["ref"] for i in res_multi["queue"]], ["bug-fallback.md"])
+
+        # 3. Sole standalone top-level epic-* container: pulled leaf, after prereq, bare id precedence over backlog,
+        #    .md path expansion, and unmocked tickets.py mark
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp)
+            _install_real_tickets(proj)
+            (proj / "SPEC.md").write_text("# Spec\n", encoding="utf-8")
+            solo_epic = proj / "_bmad-output" / "epic-standalone"
+            (solo_epic / "tickets").mkdir(parents=True)
+            (solo_epic / "epic-standalone.md").write_text(
+                "---\ntype: epic\ntitle: Standalone Epic\n---\n# Standalone Epic\n", encoding="utf-8"
+            )
+            (solo_epic / "tickets" / "tickets.toml").write_text(
+                '[[entry]]\nid = 1\ntype = "story"\ntitle = "First standalone story"\n'
+                'context = ["SPEC.md"]\nverify = "first passes"\n'
+                '[[entry]]\nid = 2\ntype = "story"\ntitle = "Second standalone story"\n'
+                'after = [1]\nverify = "second passes"\n',
+                encoding="utf-8",
+            )
+            (solo_epic / "tickets" / "story-first-standalone-story.md").write_text(
+                "---\nid: 1\ntype: story\ntitle: First standalone story\ncontext:\n  - SPEC.md\n---\n"
+                "# First standalone story\n\nVerify: leaf first passes\n",
+                encoding="utf-8",
+            )
+            # Both inline backlog id = 1 and an actual backlog/1.md file must NOT shadow bare "1",
+            # while explicit "backlog/1.md" still targets that file directly
+            backlog_dir = proj / "_bmad-output" / "backlog"
+            backlog_dir.mkdir(parents=True)
+            (backlog_dir / "tickets.toml").write_text(
+                '[[entry]]\nid = 1\ntype = "bug"\ntitle = "Backlog entry one"\n', encoding="utf-8"
+            )
+            (backlog_dir / "1.md").write_text(
+                "---\ntype: bug\ntitle: Shadowing backlog file\n---\n# Shadowing backlog file\n", encoding="utf-8"
+            )
+
+            with mock.patch.object(rt, "resolve_workflow_customization", return_value=_default_workflow()):
+                res_epic = rt.resolve_targets(proj, ["epic-standalone"], check_git=False)
+                res_md = rt.resolve_targets(proj, ["_bmad-output/epic-standalone/epic-standalone.md"], check_git=False)
+                res_one = rt.resolve_targets(proj, ["1"], check_git=False)
+                res_explicit_backlog_md = rt.resolve_targets(proj, ["backlog/1.md"], check_git=False)
+                res_blocked = rt.resolve_targets(proj, ["2"], check_git=False)
+
+            self.assertTrue(res_epic["ok"], msg=res_epic)
+            self.assertEqual(res_epic["initiative"], "epic-standalone")
+            self.assertEqual([i["ref"] for i in res_epic["queue"]], ["1", "2"])
+            self.assertEqual([i["ref"] for i in res_md["queue"]], ["1", "2"])
+            self.assertTrue(res_explicit_backlog_md["ok"], msg=res_explicit_backlog_md)
+            self.assertEqual(res_explicit_backlog_md["queue"][0]["spec_file"], "_bmad-output/backlog/1.md")
+
+            self.assertTrue(res_one["ok"], msg=res_one)
+            item1 = res_one["queue"][0]
+            self.assertEqual(item1["epic_file"], "_bmad-output/epic-standalone/epic-standalone.md")
+            self.assertEqual(item1["story_file"], "_bmad-output/epic-standalone/tickets/story-first-standalone-story.md")
+            self.assertEqual(item1["context"], ["SPEC.md"])
+            self.assertEqual(item1["verify"], "leaf first passes")
+            self.assertEqual(item1["mark_args"], ["epic-standalone", "1"])
+
+            # Targeting 2 alone blocks on unmet prerequisite 1
+            self.assertFalse(res_blocked["ok"])
+            self.assertEqual(res_blocked["unmet_prerequisites"][0]["requires"], "1")
+
+            # Run unmocked tickets.py mark using item1["mark_args"], then story 2 unblocks
+            mark_proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(proj / "_bmad" / "method" / "scripts" / "tickets.py"),
+                    "--project-root",
+                    str(proj),
+                    "mark",
+                    *item1["mark_args"],
+                    "done",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(mark_proc.returncode, 0, msg=mark_proc.stdout + mark_proc.stderr)
+            with mock.patch.object(rt, "resolve_workflow_customization", return_value=_default_workflow()):
+                res_unblocked = rt.resolve_targets(proj, ["2"], check_git=False)
+            self.assertTrue(res_unblocked["ok"], msg=res_unblocked)
+            self.assertEqual([i["ref"] for i in res_unblocked["queue"]], ["2"])
+
+        # 4. Empty standalone epic raises ResolveError (never queues container .md as spec_file)
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp)
+            _install_real_tickets(proj)
+            empty_epic = proj / "_bmad-output" / "epic-empty"
+            (empty_epic / "tickets").mkdir(parents=True)
+            (empty_epic / "epic-empty.md").write_text(
+                "---\ntype: epic\ntitle: Empty Epic\n---\n# Empty Epic\n", encoding="utf-8"
+            )
+            (empty_epic / "tickets" / "tickets.toml").write_text("# no entries yet\n", encoding="utf-8")
+            with mock.patch.object(rt, "resolve_workflow_customization", return_value=_default_workflow()):
+                with self.assertRaises(rt.ResolveError) as ctx_slug:
+                    rt.resolve_targets(proj, ["epic-empty"], check_git=False)
+                self.assertIn("no stories/tickets", str(ctx_slug.exception))
+                with self.assertRaises(rt.ResolveError) as ctx_md:
+                    rt.resolve_targets(proj, ["_bmad-output/epic-empty/epic-empty.md"], check_git=False)
+                self.assertIn("no stories/tickets", str(ctx_md.exception))
+
+        # 5. Sole program-* container: backlog still resolves; targeting program .md or story ref errors clearly
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp)
+            _install_real_tickets(proj)
+            prog = proj / "_bmad-output" / "program-suite"
+            (prog / "tickets").mkdir(parents=True)
+            (prog / "program-suite.md").write_text(
+                "---\ntype: program\ntitle: Suite Program\n---\n# Suite Program\n", encoding="utf-8"
+            )
+            (prog / "tickets" / "tickets.toml").write_text(
+                '[[initiative]]\nid = 1\nslug = "initiative-child"\ntitle = "Child"\n', encoding="utf-8"
+            )
+            child = prog / "tickets" / "initiative-child"
+            child.mkdir(parents=True)
+            (child / "initiative-child.md").write_text(
+                "---\ntype: initiative\ntitle: Child\n---\n# Child\n", encoding="utf-8"
+            )
+            backlog_dir = proj / "_bmad-output" / "backlog"
+            backlog_dir.mkdir(parents=True)
+            (backlog_dir / "bug-prog.md").write_text(
+                "---\ntype: bug\ntitle: Program backlog bug\n---\n# Program backlog bug\n", encoding="utf-8"
+            )
+            with mock.patch.object(rt, "resolve_workflow_customization", return_value=_default_workflow()):
+                res_prog_backlog = rt.resolve_targets(proj, ["bug-prog"], check_git=False)
+                self.assertTrue(res_prog_backlog["ok"], msg=res_prog_backlog)
+                self.assertEqual([i["ref"] for i in res_prog_backlog["queue"]], ["bug-prog.md"])
+                with self.assertRaises(rt.ResolveError) as ctx_prog_md:
+                    rt.resolve_targets(proj, ["_bmad-output/program-suite/program-suite.md"], check_git=False)
+                self.assertIn("program container", str(ctx_prog_md.exception))
+                with self.assertRaises(rt.ResolveError) as ctx_prog_ref:
+                    rt.resolve_targets(proj, ["1.1"], check_git=False)
+                self.assertIn("program container", str(ctx_prog_ref.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
