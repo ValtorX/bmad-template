@@ -36,8 +36,9 @@ This repository dogfoods its own BMad installation in **`local` mode** with `--l
 - **Git workflow, two repositories, & commit hygiene:**
   - **Two separate Git histories:** The root repository tracks only canonical public template files (`.agents/`, `_bmad/`, `_bmad-output/`, and `.claude` are excluded via `.git/info/exclude`). When `_bmad-output/.git` exists, `_bmad-output/` is its own nested Git repository with a separate history for BMad specs, tickets, plans, and reviews — commit BMad artifacts there with `git -C _bmad-output ...` instead of the root repository, and never force-add `_bmad-output/` to the root repository.
   - **Pull requests & CodeRabbit review:** After creating a pull request on this repository, manually trigger a CodeRabbit review by posting a PR comment containing `@coderabbitai review` (for example, `gh pr comment <number> --body "@coderabbitai review"`). After pushing fixes for issues CodeRabbit reported, reply to each addressed CodeRabbit review thread referencing the fix commit and summarizing what changed (for example, `gh api repos/ValtorX/bmad-template/pulls/<number>/comments/<comment_id>/replies -f body="..."`).
-  - Never run destructive git commands (`git clean`, `git reset --hard`, `git checkout .`) that destroy uncommitted work; use `git stash` instead.
-  - Never run `git push` without explicit user approval in the current request (applies to both the root repo and `_bmad-output/`).
+  - Never run destructive git commands (`git clean`, `git reset --hard`, `git checkout .`) or force-push; use `git stash` instead.
+  - Never commit or push code, script, test, build, or CI changes directly to protected branches (`main`, `master`, `develop`). Strictly non-code documentation/Markdown updates (`docs/`, `README.md`, `AGENTS.md`, `customization/agents-rules.md`) may be committed and pushed directly on `main` (fall back to a feature branch if remote branch protection blocks it).
+  - Pushing feature branches (and `_bmad-output/` when `_bmad-output/.git` exists) is allowed. Always ask the user before opening a pull request to merge into a protected branch — and permission to open a PR is not permission to merge it.
   - Commit messages and pull request titles/descriptions must carry no AI attribution (no `Co-Authored-By` trailer for a model or agent, no model or harness name, no "Generated with ..." line).
   - Never commit a secret (PAT, password, token, client secret, or connection string with credentials).
 
@@ -72,8 +73,9 @@ uv run --no-project --python 3.12 installer\install.py --template-root . --mode 
 - **Managed blocks:** Never hand-edit `AGENTS.md` inside `<!-- bmad-template:start -->` / `<!-- bmad-template:end -->` or `<!-- bmad:context -->` markers. Put project-specific rules outside these markers (or update `bmad-project-context` for the BMad context block).
 - **Project skill overrides:** Put project-specific overrides for inherited BMad skills in `_bmad/custom/project/<skill>.toml` so `bmad-sync` merges them cleanly with inherited defaults instead of overwriting them.
 - **Git safety & commit hygiene:**
-  - Never run destructive git commands (`git clean`, `git reset --hard`, `git checkout .`) that destroy uncommitted work; use `git stash` instead.
-  - Never run `git push` without explicit user approval in the current request.
+  - Never run destructive git commands (`git clean`, `git reset --hard`, `git checkout .`) or force-push; use `git stash` instead.
+  - Never commit or push code, test, build, or CI changes directly to protected branches (`main`, `master`, `develop`). Strictly non-code updates (`docs/`, `README.md`, `AGENTS.md`, synced `.agents/` or `_bmad/`) may be committed and pushed directly on `main` (fall back to a feature branch if remote branch protection blocks it).
+  - Pushing feature branches is allowed. Always ask the user before opening a pull request to merge into a protected branch — and permission to open a PR is not permission to merge it.
   - Commit messages and pull request titles/descriptions must carry no AI attribution (no `Co-Authored-By` trailer for a model or agent, no model or harness name, no "Generated with ..." line).
 - **Secrets:** Never commit a secret (PAT, password, token, client secret, or connection string with credentials).
 - **Windows long paths (Git setting only):** When creating git worktrees on Windows, pass `git -c core.longpaths=true worktree add <path> <rev>` and set `git config core.longpaths true` inside the worktree (this configures Git per-repo and does not require enabling Windows OS registry long paths).
