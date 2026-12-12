@@ -24,7 +24,7 @@ All you need is `bmad-sync.cmd` — no Node.js, no Python, no Git pre-install, a
 
 2. On a downloaded first run with no arguments, `bmad-sync.cmd` leaves your current directory untouched and automatically:
    - Installs pinned `uv` to `%USERPROFILE%\.local\bin` (added to your user `PATH`).
-   - Installs PortableGit to `%LOCALAPPDATA%\BmadTemplate\git` (added to your user `PATH`) if `git` is not already installed.
+   - Installs PortableGit to `%USERPROFILE%\.local\PortableGit` (added to your user `PATH`; automatically migrates any older `%LOCALAPPDATA%\BmadTemplate\git` install and updates your user `PATH`) if `git` is not already installed.
    - Clones this shared template repository into `%LOCALAPPDATA%\BmadTemplate\repo`.
    - Provisions Python 3.12 via `uv` and installs a self-updating `bmad-sync.cmd` into `%USERPROFILE%\.local\bin` on your user `PATH`.
 

@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -3830,6 +3831,8 @@ class Program
                 ? Environment.GetEnvironmentVariable("BMAD_NEW_PATH_ENTRY")
                 : Environment.GetEnvironmentVariable("NEW_PATH_ENTRY");
             string logPath = Environment.GetEnvironmentVariable("BMAD_TEST_USER_PATH_LOG");
+            string replaceLogPath = Environment.GetEnvironmentVariable("BMAD_TEST_USER_PATH_REPLACE_LOG");
+            string oldEntry = Environment.GetEnvironmentVariable("OLD_PATH_ENTRY");
             if (entry == null)
             {
                 Console.Error.WriteLine("ps-shim: missing PATH entry environment variable");
@@ -3838,6 +3841,10 @@ class Program
             if (!string.IsNullOrEmpty(logPath))
             {
                 File.AppendAllText(logPath, entry + Environment.NewLine);
+            }
+            if (!string.IsNullOrEmpty(replaceLogPath) && !string.IsNullOrEmpty(oldEntry))
+            {
+                File.AppendAllText(replaceLogPath, oldEntry + " => " + entry + Environment.NewLine);
             }
             return 0;
         }
@@ -3954,11 +3961,14 @@ class Program
                     "BMAD_GIT_FILE_VER",
                     "BMAD_GIT_URL",
                     "BMAD_GIT_SHA256",
+                    "BMAD_PORTABLE_GIT_DIR",
                     "BMAD_OFFLINE",
                     "BMAD_SKIP_USER_PATH",
                     "BMAD_TEST_SFX_FAIL",
                     "BMAD_TEST_SFX_NEG_FAIL",
                     "BMAD_TEST_SFX_EMPTY",
+                    "BMAD_TEST_USER_PATH_REPLACE_LOG",
+                    "OLD_PATH_ENTRY",
                     "NEW_PATH_ENTRY",
                     "BMAD_NEW_PATH_ENTRY",
                     "UV_PYTHON",
@@ -3970,6 +3980,7 @@ class Program
                         "PATH": minimal_path,
                         "BMAD_CACHE_ROOT": str(cache_dir),
                         "BMAD_BIN_DIR": str(bin_dir),
+                        "BMAD_PORTABLE_GIT_DIR": str(cache_dir / "git"),
                         "BMAD_REPO_URL": str(remote_repo),
                         "BMAD_REPO_BRANCH": "main",
                         "BMAD_GIT_URL": fake_sfx_exe.as_uri(),
@@ -4044,10 +4055,11 @@ class Program
             self.assertNotIn("-gm2", sfx_entries1[0].lower())
             self.assertIn(str(cache1 / "git" / "cmd"), _read_lines(upath_log1))
 
-            # Case 2: Recovery from failed v1.0.0 cache (stale <cache>\git + orphaned <cache>\PortableGit)
+            # Case 2: Recovery from failed managed cache (stale <cache>\git + orphaned <cache>\PortableGit)
             # Also exercises BMAD_GIT_URL override without BMAD_GIT_SHA256 warning branch
             cache2 = tmp_path / "cache-recover"
             (cache2 / "git").mkdir(parents=True)
+            (cache2 / "git" / ".bmad-portablegit").write_text("managed-by-bmad-sync\n", encoding="utf-8")
             (cache2 / "git" / "stale.tmp").write_text("stale partial", encoding="utf-8")
             (cache2 / "PortableGit" / "cmd").mkdir(parents=True)
             (cache2 / "PortableGit" / "cmd" / "git.exe").write_bytes(b"orphaned v1.0.0 git")
@@ -4268,6 +4280,7 @@ class Program
             (cache5b / "PortableGit").mkdir(parents=True)
             (cache5b / "PortableGit" / "keep.txt").write_text("keep-orphan", encoding="utf-8")
             (cache5b / "git").mkdir(parents=True)
+            (cache5b / "git" / ".bmad-portablegit").write_text("managed-by-bmad-sync\n", encoding="utf-8")
             (cache5b / "git" / "keep.txt").write_text("keep-git", encoding="utf-8")
             bin5b = tmp_path / "bin-sha-preserve"
             sfx_log5b = tmp_path / "sfx5b.log"
@@ -4373,6 +4386,300 @@ class Program
             self.assertFalse((cache5e / "git").exists())
             self.assertFalse((bin5e / "bmad-sync.cmd").exists())
             self.assertEqual(list(empty_cwd.iterdir()), [])
+
+            # Case 6: Default PortableGit install location resolves to %USERPROFILE%\.local\PortableGit
+            fake_home6 = tmp_path / "home-default-pgit"
+            fake_home6.mkdir()
+            cache6 = tmp_path / "cache-default-pgit"
+            bin6 = fake_home6 / ".local" / "bin"
+            sfx_log6 = tmp_path / "sfx6.log"
+            upath_log6 = tmp_path / "upath6.log"
+            reg6 = tmp_path / "reg6.json"
+            expected_pgit6 = fake_home6 / ".local" / "PortableGit"
+            p6 = _run_cmd_script(
+                dl_cmd,
+                "bootstrap",
+                "--registry",
+                str(reg6),
+                env=_make_env(
+                    cache6,
+                    bin6,
+                    sfx_log6,
+                    upath_log6,
+                    USERPROFILE=str(fake_home6),
+                    BMAD_PORTABLE_GIT_DIR=None,
+                ),
+            )
+            self.assertEqual(p6.returncode, 0, msg=p6.stdout + p6.stderr)
+            self.assertIn("PortableGit installed and added to your user PATH.", p6.stdout)
+            self.assertTrue((expected_pgit6 / "cmd" / "git.exe").is_file())
+            self.assertFalse((cache6 / "git").exists())
+            self.assertIn(str(expected_pgit6 / "cmd"), _read_lines(upath_log6))
+
+            # Case 7: Automatic legacy migration from <cache>\git to new PortableGit dir (even with legacy on PATH)
+            cache7 = tmp_path / "cache-legacy-migrate"
+            (cache7 / "git" / "cmd").mkdir(parents=True)
+            shutil.copy2(git_shim_exe, cache7 / "git" / "cmd" / "git.exe")
+            (cache7 / "git" / "migrated-marker.txt").write_text("from-legacy", encoding="utf-8")
+            pgit7 = tmp_path / "Local (PortableGit) Target"
+            bin7 = tmp_path / "bin-legacy-migrate"
+            sfx_log7 = tmp_path / "sfx7.log"
+            upath_log7 = tmp_path / "upath7.log"
+            replace_log7 = tmp_path / "replace7.log"
+            reg7 = tmp_path / "reg7.json"
+            p7 = _run_cmd_script(
+                dl_cmd,
+                "bootstrap",
+                "--registry",
+                str(reg7),
+                env=_make_env(
+                    cache7,
+                    bin7,
+                    sfx_log7,
+                    upath_log7,
+                    PATH=f"{cache7 / 'git' / 'cmd'};{minimal_path}",
+                    BMAD_PORTABLE_GIT_DIR=str(pgit7),
+                    BMAD_GIT_URL=unreachable_sfx,
+                    BMAD_GIT_SHA256="1" * 64,
+                    BMAD_TEST_USER_PATH_REPLACE_LOG=str(replace_log7),
+                ),
+            )
+            self.assertEqual(p7.returncode, 0, msg=p7.stdout + p7.stderr)
+            self.assertIn("Moving PortableGit", p7.stdout)
+            self.assertIn("user PATH updated.", p7.stdout)
+            self.assertTrue((pgit7 / "cmd" / "git.exe").is_file())
+            self.assertTrue((pgit7 / "migrated-marker.txt").is_file())
+            self.assertFalse((cache7 / "git").exists())
+            self.assertTrue((cache7 / "repo" / ".git").exists())
+            self.assertEqual(_read_lines(sfx_log7), [])
+            self.assertIn(str(pgit7 / "cmd"), _read_lines(upath_log7))
+            self.assertIn(f"{cache7 / 'git' / 'cmd'} => {pgit7 / 'cmd'}", _read_lines(replace_log7))
+
+            # Case 8: Locked file inside legacy <cache>\git warns cleanly and falls back to existing PortableGit
+            cache8 = tmp_path / "cache-legacy-locked"
+            (cache8 / "git" / "cmd").mkdir(parents=True)
+            shutil.copy2(git_shim_exe, cache8 / "git" / "cmd" / "git.exe")
+            locked_file8 = cache8 / "git" / "locked.tmp"
+            pgit8 = tmp_path / "pgit-locked-target"
+            bin8 = tmp_path / "bin-legacy-locked"
+            sfx_log8 = tmp_path / "sfx8.log"
+            upath_log8 = tmp_path / "upath8.log"
+            reg8 = tmp_path / "reg8.json"
+            with open(locked_file8, "wb") as _lock_handle:
+                _lock_handle.write(b"in-use")
+                _lock_handle.flush()
+                p8 = _run_cmd_script(
+                    dl_cmd,
+                    "bootstrap",
+                    "--registry",
+                    str(reg8),
+                    env=_make_env(
+                        cache8,
+                        bin8,
+                        sfx_log8,
+                        upath_log8,
+                        PATH=f"{cache8 / 'git' / 'cmd'};{minimal_path}",
+                        BMAD_PORTABLE_GIT_DIR=str(pgit8),
+                        BMAD_GIT_URL=unreachable_sfx,
+                        BMAD_GIT_SHA256="1" * 64,
+                    ),
+                )
+            self.assertEqual(p8.returncode, 0, msg=p8.stdout + p8.stderr)
+            self.assertIn("Warning: could not move", p8.stdout)
+            self.assertTrue((cache8 / "git" / "cmd" / "git.exe").is_file())
+            self.assertFalse(pgit8.exists())
+            self.assertTrue((cache8 / "repo" / ".git").exists())
+            self.assertEqual(_read_lines(sfx_log8), [])
+
+            # Case 9: Relative BMAD_PORTABLE_GIT_DIR is rejected with exit code 2
+            cache9 = tmp_path / "cache-rel-pgit"
+            bin9 = tmp_path / "bin-rel-pgit"
+            sfx_log9 = tmp_path / "sfx9.log"
+            upath_log9 = tmp_path / "upath9.log"
+            p9 = _run_cmd_script(
+                dl_cmd,
+                "bootstrap",
+                "--no-shim",
+                env=_make_env(cache9, bin9, sfx_log9, upath_log9, BMAD_PORTABLE_GIT_DIR=r"relative\PortableGit"),
+            )
+            self.assertEqual(p9.returncode, 2, msg=p9.stdout + p9.stderr)
+            self.assertIn("BMAD_PORTABLE_GIT_DIR must be an absolute path", p9.stdout + p9.stderr)
+
+            # Case 10: Canonical path equivalence (<cache>\git\. matches <cache>\git) skips destructive legacy cleanup
+            cache10 = tmp_path / "cache-canonical-same"
+            (cache10 / "git" / "cmd").mkdir(parents=True)
+            shutil.copy2(git_shim_exe, cache10 / "git" / "cmd" / "git.exe")
+            bin10 = tmp_path / "bin-canonical-same"
+            sfx_log10 = tmp_path / "sfx10.log"
+            upath_log10 = tmp_path / "upath10.log"
+            reg10 = tmp_path / "reg10.json"
+            p10 = _run_cmd_script(
+                dl_cmd,
+                "bootstrap",
+                "--no-shim",
+                "--registry",
+                str(reg10),
+                env=_make_env(
+                    cache10,
+                    bin10,
+                    sfx_log10,
+                    upath_log10,
+                    BMAD_PORTABLE_GIT_DIR=f"{cache10}\\git\\.",
+                    BMAD_GIT_URL=unreachable_sfx,
+                    BMAD_GIT_SHA256="1" * 64,
+                ),
+            )
+            self.assertEqual(p10.returncode, 0, msg=p10.stdout + p10.stderr)
+            self.assertTrue((cache10 / "git" / "cmd" / "git.exe").is_file())
+            self.assertTrue((cache10 / "repo" / ".git").exists())
+            self.assertEqual(_read_lines(sfx_log10), [])
+
+            # Case 11a: Occupied unowned BMAD_PORTABLE_GIT_DIR is rejected before migration (files preserved)
+            cache11 = tmp_path / "cache-occupied-migrate"
+            (cache11 / "git" / "cmd").mkdir(parents=True)
+            shutil.copy2(git_shim_exe, cache11 / "git" / "cmd" / "git.exe")
+            occupied11 = tmp_path / "User Tools (Occupied)"
+            occupied11.mkdir()
+            (occupied11 / "user-file.txt").write_text("do-not-delete", encoding="utf-8")
+            bin11 = tmp_path / "bin-occupied-migrate"
+            sfx_log11 = tmp_path / "sfx11.log"
+            upath_log11 = tmp_path / "upath11.log"
+            p11a = _run_cmd_script(
+                dl_cmd,
+                "bootstrap",
+                "--no-shim",
+                env=_make_env(
+                    cache11,
+                    bin11,
+                    sfx_log11,
+                    upath_log11,
+                    PATH=f"{cache11 / 'git' / 'cmd'};{minimal_path}",
+                    BMAD_PORTABLE_GIT_DIR=str(occupied11),
+                    BMAD_GIT_URL=unreachable_sfx,
+                ),
+            )
+            self.assertEqual(p11a.returncode, 1, msg=p11a.stdout + p11a.stderr)
+            self.assertIn("not managed by bmad-sync", p11a.stdout + p11a.stderr)
+            self.assertEqual((occupied11 / "user-file.txt").read_text(encoding="utf-8"), "do-not-delete")
+            self.assertTrue((cache11 / "git" / "cmd" / "git.exe").is_file())
+
+            # Case 11b: Occupied unowned BMAD_PORTABLE_GIT_DIR is rejected before fresh install (no download, files preserved)
+            cache11b = tmp_path / "cache-occupied-fresh"
+            bin11b = tmp_path / "bin-occupied-fresh"
+            sfx_log11b = tmp_path / "sfx11b.log"
+            upath_log11b = tmp_path / "upath11b.log"
+            p11b = _run_cmd_script(
+                dl_cmd,
+                "bootstrap",
+                "--no-shim",
+                env=_make_env(
+                    cache11b,
+                    bin11b,
+                    sfx_log11b,
+                    upath_log11b,
+                    BMAD_PORTABLE_GIT_DIR=str(occupied11),
+                ),
+            )
+            self.assertEqual(p11b.returncode, 1, msg=p11b.stdout + p11b.stderr)
+            self.assertIn("not managed by bmad-sync", p11b.stdout + p11b.stderr)
+            self.assertEqual((occupied11 / "user-file.txt").read_text(encoding="utf-8"), "do-not-delete")
+            self.assertEqual(_read_lines(sfx_log11b), [])
+
+            # Case 11c: Owned partial BMAD_PORTABLE_GIT_DIR (.bmad-portablegit marker) is safely recovered
+            cache11c = tmp_path / "cache-owned-recover"
+            owned11c = tmp_path / "pgit-owned-partial"
+            owned11c.mkdir()
+            (owned11c / ".bmad-portablegit").write_text("managed-by-bmad-sync\n", encoding="utf-8")
+            (owned11c / "partial.tmp").write_text("interrupted", encoding="utf-8")
+            bin11c = tmp_path / "bin-owned-recover"
+            sfx_log11c = tmp_path / "sfx11c.log"
+            upath_log11c = tmp_path / "upath11c.log"
+            reg11c = tmp_path / "reg11c.json"
+            p11c = _run_cmd_script(
+                dl_cmd,
+                "bootstrap",
+                "--no-shim",
+                "--registry",
+                str(reg11c),
+                env=_make_env(
+                    cache11c,
+                    bin11c,
+                    sfx_log11c,
+                    upath_log11c,
+                    BMAD_PORTABLE_GIT_DIR=str(owned11c),
+                ),
+            )
+            self.assertEqual(p11c.returncode, 0, msg=p11c.stdout + p11c.stderr)
+            self.assertTrue((owned11c / "cmd" / "git.exe").is_file())
+            self.assertTrue((owned11c / ".bmad-portablegit").is_file())
+            self.assertFalse((owned11c / "partial.tmp").exists())
+
+            # Case 11d: Unowned files inside %BMAD_CACHE_ROOT%\git are also rejected when BMAD_PORTABLE_GIT_DIR equals it
+            cache11d = tmp_path / "cache-occupied-same-legacy"
+            (cache11d / "git").mkdir(parents=True)
+            (cache11d / "git" / "user-file.txt").write_text("keep-same-legacy", encoding="utf-8")
+            bin11d = tmp_path / "bin-occupied-same-legacy"
+            sfx_log11d = tmp_path / "sfx11d.log"
+            upath_log11d = tmp_path / "upath11d.log"
+            p11d = _run_cmd_script(
+                dl_cmd,
+                "bootstrap",
+                "--no-shim",
+                env=_make_env(
+                    cache11d,
+                    bin11d,
+                    sfx_log11d,
+                    upath_log11d,
+                    BMAD_PORTABLE_GIT_DIR=str(cache11d / "git"),
+                ),
+            )
+            self.assertEqual(p11d.returncode, 1, msg=p11d.stdout + p11d.stderr)
+            self.assertIn("not managed by bmad-sync", p11d.stdout + p11d.stderr)
+            self.assertEqual((cache11d / "git" / "user-file.txt").read_text(encoding="utf-8"), "keep-same-legacy")
+            self.assertEqual(_read_lines(sfx_log11d), [])
+
+            # Case 12: Cross-volume :move_dir_safe preserves complete destination when locked source removal fails
+            cmd_text = BOOTSTRAP_CMD.read_text(encoding="utf-8")
+            m_move = re.search(
+                r":move_dir_safe.*?powershell\.exe -NoProfile -ExecutionPolicy Bypass -Command \^\r?\n(.*?)\r?\nif errorlevel 1",
+                cmd_text,
+                re.S,
+            )
+            self.assertIsNotNone(m_move, msg="Could not locate :move_dir_safe PowerShell command in bmad-sync.cmd")
+            ps_lines = []
+            for raw_line in m_move.group(1).splitlines():
+                stripped = raw_line.strip().rstrip("^").strip()
+                if stripped.startswith('"') and stripped.endswith('"'):
+                    stripped = stripped[1:-1].replace('\\"', '"')
+                ps_lines.append(stripped)
+            ps_script_cross = "\n".join(ps_lines).replace(
+                "if ($srcRoot.Equals($dstRoot, [System.StringComparison]::OrdinalIgnoreCase))",
+                "if ($false)",
+            )
+            self.assertIn("if ($false)", ps_script_cross)
+            src12 = tmp_path / "cross-src-git"
+            (src12 / "cmd").mkdir(parents=True)
+            shutil.copy2(git_shim_exe, src12 / "cmd" / "git.exe")
+            locked12 = src12 / "locked.tmp"
+            dst12 = tmp_path / "cross-dst-git"
+            env12 = os.environ.copy()
+            env12["BMAD_MOVE_SRC"] = str(src12)
+            env12["BMAD_MOVE_DST"] = str(dst12)
+            with open(locked12, "wb") as _lock12:
+                _lock12.write(b"locked-in-use")
+                _lock12.flush()
+                p12 = subprocess.run(
+                    [str(real_ps), "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script_cross],
+                    env=env12,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    check=False,
+                )
+            self.assertEqual(p12.returncode, 0, msg=p12.stdout + p12.stderr)
+            self.assertIn("Warning: PortableGit copied to", p12.stdout)
+            self.assertTrue((dst12 / "cmd" / "git.exe").is_file())
+            self.assertTrue((dst12 / ".bmad-portablegit").is_file())
 
 
 if __name__ == "__main__":
