@@ -3830,6 +3830,8 @@ class Program
                 ? Environment.GetEnvironmentVariable("BMAD_NEW_PATH_ENTRY")
                 : Environment.GetEnvironmentVariable("NEW_PATH_ENTRY");
             string logPath = Environment.GetEnvironmentVariable("BMAD_TEST_USER_PATH_LOG");
+            string replaceLogPath = Environment.GetEnvironmentVariable("BMAD_TEST_USER_PATH_REPLACE_LOG");
+            string oldEntry = Environment.GetEnvironmentVariable("OLD_PATH_ENTRY");
             if (entry == null)
             {
                 Console.Error.WriteLine("ps-shim: missing PATH entry environment variable");
@@ -3838,6 +3840,10 @@ class Program
             if (!string.IsNullOrEmpty(logPath))
             {
                 File.AppendAllText(logPath, entry + Environment.NewLine);
+            }
+            if (!string.IsNullOrEmpty(replaceLogPath) && !string.IsNullOrEmpty(oldEntry))
+            {
+                File.AppendAllText(replaceLogPath, oldEntry + " => " + entry + Environment.NewLine);
             }
             return 0;
         }
@@ -3954,11 +3960,14 @@ class Program
                     "BMAD_GIT_FILE_VER",
                     "BMAD_GIT_URL",
                     "BMAD_GIT_SHA256",
+                    "BMAD_PORTABLE_GIT_DIR",
                     "BMAD_OFFLINE",
                     "BMAD_SKIP_USER_PATH",
                     "BMAD_TEST_SFX_FAIL",
                     "BMAD_TEST_SFX_NEG_FAIL",
                     "BMAD_TEST_SFX_EMPTY",
+                    "BMAD_TEST_USER_PATH_REPLACE_LOG",
+                    "OLD_PATH_ENTRY",
                     "NEW_PATH_ENTRY",
                     "BMAD_NEW_PATH_ENTRY",
                     "UV_PYTHON",
@@ -3970,6 +3979,7 @@ class Program
                         "PATH": minimal_path,
                         "BMAD_CACHE_ROOT": str(cache_dir),
                         "BMAD_BIN_DIR": str(bin_dir),
+                        "BMAD_PORTABLE_GIT_DIR": str(cache_dir / "git"),
                         "BMAD_REPO_URL": str(remote_repo),
                         "BMAD_REPO_BRANCH": "main",
                         "BMAD_GIT_URL": fake_sfx_exe.as_uri(),
@@ -4373,6 +4383,124 @@ class Program
             self.assertFalse((cache5e / "git").exists())
             self.assertFalse((bin5e / "bmad-sync.cmd").exists())
             self.assertEqual(list(empty_cwd.iterdir()), [])
+
+            # Case 6: Default PortableGit install location resolves to %USERPROFILE%\.local\PortableGit
+            fake_home6 = tmp_path / "home-default-pgit"
+            fake_home6.mkdir()
+            cache6 = tmp_path / "cache-default-pgit"
+            bin6 = fake_home6 / ".local" / "bin"
+            sfx_log6 = tmp_path / "sfx6.log"
+            upath_log6 = tmp_path / "upath6.log"
+            reg6 = tmp_path / "reg6.json"
+            expected_pgit6 = fake_home6 / ".local" / "PortableGit"
+            p6 = _run_cmd_script(
+                dl_cmd,
+                "bootstrap",
+                "--registry",
+                str(reg6),
+                env=_make_env(
+                    cache6,
+                    bin6,
+                    sfx_log6,
+                    upath_log6,
+                    USERPROFILE=str(fake_home6),
+                    BMAD_PORTABLE_GIT_DIR=None,
+                ),
+            )
+            self.assertEqual(p6.returncode, 0, msg=p6.stdout + p6.stderr)
+            self.assertIn("PortableGit installed and added to your user PATH.", p6.stdout)
+            self.assertTrue((expected_pgit6 / "cmd" / "git.exe").is_file())
+            self.assertFalse((cache6 / "git").exists())
+            self.assertIn(str(expected_pgit6 / "cmd"), _read_lines(upath_log6))
+
+            # Case 7: Automatic legacy migration from <cache>\git to new PortableGit dir (even with legacy on PATH)
+            cache7 = tmp_path / "cache-legacy-migrate"
+            (cache7 / "git" / "cmd").mkdir(parents=True)
+            shutil.copy2(git_shim_exe, cache7 / "git" / "cmd" / "git.exe")
+            (cache7 / "git" / "migrated-marker.txt").write_text("from-legacy", encoding="utf-8")
+            pgit7 = tmp_path / "Local (PortableGit) Target"
+            bin7 = tmp_path / "bin-legacy-migrate"
+            sfx_log7 = tmp_path / "sfx7.log"
+            upath_log7 = tmp_path / "upath7.log"
+            replace_log7 = tmp_path / "replace7.log"
+            reg7 = tmp_path / "reg7.json"
+            p7 = _run_cmd_script(
+                dl_cmd,
+                "bootstrap",
+                "--registry",
+                str(reg7),
+                env=_make_env(
+                    cache7,
+                    bin7,
+                    sfx_log7,
+                    upath_log7,
+                    PATH=f"{cache7 / 'git' / 'cmd'};{minimal_path}",
+                    BMAD_PORTABLE_GIT_DIR=str(pgit7),
+                    BMAD_GIT_URL=unreachable_sfx,
+                    BMAD_GIT_SHA256="1" * 64,
+                    BMAD_TEST_USER_PATH_REPLACE_LOG=str(replace_log7),
+                ),
+            )
+            self.assertEqual(p7.returncode, 0, msg=p7.stdout + p7.stderr)
+            self.assertIn("Moving PortableGit", p7.stdout)
+            self.assertIn("user PATH updated.", p7.stdout)
+            self.assertTrue((pgit7 / "cmd" / "git.exe").is_file())
+            self.assertTrue((pgit7 / "migrated-marker.txt").is_file())
+            self.assertFalse((cache7 / "git").exists())
+            self.assertTrue((cache7 / "repo" / ".git").exists())
+            self.assertEqual(_read_lines(sfx_log7), [])
+            self.assertIn(str(pgit7 / "cmd"), _read_lines(upath_log7))
+            self.assertIn(f"{cache7 / 'git' / 'cmd'} => {pgit7 / 'cmd'}", _read_lines(replace_log7))
+
+            # Case 8: Locked file inside legacy <cache>\git warns cleanly and falls back to existing PortableGit
+            cache8 = tmp_path / "cache-legacy-locked"
+            (cache8 / "git" / "cmd").mkdir(parents=True)
+            shutil.copy2(git_shim_exe, cache8 / "git" / "cmd" / "git.exe")
+            locked_file8 = cache8 / "git" / "locked.tmp"
+            pgit8 = tmp_path / "pgit-locked-target"
+            bin8 = tmp_path / "bin-legacy-locked"
+            sfx_log8 = tmp_path / "sfx8.log"
+            upath_log8 = tmp_path / "upath8.log"
+            reg8 = tmp_path / "reg8.json"
+            with open(locked_file8, "wb") as _lock_handle:
+                _lock_handle.write(b"in-use")
+                _lock_handle.flush()
+                p8 = _run_cmd_script(
+                    dl_cmd,
+                    "bootstrap",
+                    "--registry",
+                    str(reg8),
+                    env=_make_env(
+                        cache8,
+                        bin8,
+                        sfx_log8,
+                        upath_log8,
+                        PATH=f"{cache8 / 'git' / 'cmd'};{minimal_path}",
+                        BMAD_PORTABLE_GIT_DIR=str(pgit8),
+                        BMAD_GIT_URL=unreachable_sfx,
+                        BMAD_GIT_SHA256="1" * 64,
+                    ),
+                )
+            self.assertEqual(p8.returncode, 0, msg=p8.stdout + p8.stderr)
+            self.assertIn("Warning: could not move", p8.stdout)
+            self.assertTrue((cache8 / "git" / "cmd" / "git.exe").is_file())
+            self.assertFalse(pgit8.exists())
+            self.assertTrue((cache8 / "repo" / ".git").exists())
+            self.assertEqual(_read_lines(sfx_log8), [])
+
+            # Case 9: Relative BMAD_PORTABLE_GIT_DIR is rejected with exit code 2
+            cache9 = tmp_path / "cache-rel-pgit"
+            bin9 = tmp_path / "bin-rel-pgit"
+            sfx_log9 = tmp_path / "sfx9.log"
+            upath_log9 = tmp_path / "upath9.log"
+            p9 = _run_cmd_script(
+                dl_cmd,
+                "bootstrap",
+                "--no-shim",
+                env=_make_env(cache9, bin9, sfx_log9, upath_log9, BMAD_PORTABLE_GIT_DIR=r"relative\PortableGit"),
+            )
+            self.assertEqual(p9.returncode, 2, msg=p9.stdout + p9.stderr)
+            self.assertIn("BMAD_PORTABLE_GIT_DIR must be an absolute path", p9.stdout + p9.stderr)
 
 
 if __name__ == "__main__":
