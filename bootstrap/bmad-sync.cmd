@@ -130,8 +130,8 @@ set "BMAD_RUN_ID=%RANDOM%-%RANDOM%"
 set "UV_BIN_DIR=%BMAD_BIN_DIR%"
 set "UV_BIN_SLASH=%UV_BIN_DIR%\"
 if "%UV_BIN_DIR:~-1%"=="\" set "UV_BIN_SLASH=%UV_BIN_DIR%"
-set "PORTABLE_GIT_DIR=%BMAD_PORTABLE_GIT_DIR%"
-set "LEGACY_PORTABLE_GIT_DIR=%BMAD_CACHE_ROOT%\git"
+call :canonicalize_dir "%BMAD_PORTABLE_GIT_DIR%" PORTABLE_GIT_DIR
+call :canonicalize_dir "%BMAD_CACHE_ROOT%\git" LEGACY_PORTABLE_GIT_DIR
 set "REPO_DIR=%BMAD_CACHE_ROOT%\repo"
 
 rem Detect --offline, --no-shim, and --help/-h safely via shift loop (no glob expansion)
@@ -220,8 +220,10 @@ rem ----------------------------------------------------------------------------
 rem 2. Ensure git is installed (no admin rights; PortableGit added to user PATH)
 rem    Automatically migrates legacy %BMAD_CACHE_ROOT%\git to %PORTABLE_GIT_DIR%
 rem ----------------------------------------------------------------------------
+set "BMAD_IS_SAME_PGIT_DIR=0"
+call :is_same_path "%LEGACY_PORTABLE_GIT_DIR%" "%PORTABLE_GIT_DIR%" BMAD_IS_SAME_PGIT_DIR
 set "BMAD_HAS_LEGACY_DIFF=1"
-if /I "%LEGACY_PORTABLE_GIT_DIR%"=="%PORTABLE_GIT_DIR%" set "BMAD_HAS_LEGACY_DIFF=0"
+if "%BMAD_IS_SAME_PGIT_DIR%"=="1" set "BMAD_HAS_LEGACY_DIFF=0"
 
 call :find_on_path git.exe "%PORTABLE_GIT_DIR%\cmd\" BMAD_GIT_EXE
 if not defined BMAD_GIT_EXE goto :git_check_managed
@@ -255,6 +257,9 @@ goto :git_ready
 if "%BMAD_HAS_LEGACY_DIFF%"=="0" goto :install_git
 if not exist "%LEGACY_PORTABLE_GIT_DIR%\cmd\git.exe" goto :install_git
 
+call :check_pgit_dest_safe "%PORTABLE_GIT_DIR%"
+if errorlevel 1 exit /b 1
+
 echo [bmad-template] Moving PortableGit from "%LEGACY_PORTABLE_GIT_DIR%" to "%PORTABLE_GIT_DIR%"...
 call :move_dir_safe "%LEGACY_PORTABLE_GIT_DIR%" "%PORTABLE_GIT_DIR%"
 if errorlevel 1 goto :git_migrate_fallback
@@ -286,6 +291,9 @@ if "%OFFLINE_MODE%"=="1" (
     echo [bmad-template] Connect to the network and re-run bmad-sync to download PortableGit.
     exit /b 1
 )
+
+call :check_pgit_dest_safe "%PORTABLE_GIT_DIR%"
+if errorlevel 1 exit /b 1
 
 echo [bmad-template] Git not found. Installing PortableGit %BMAD_GIT_FILE_VER% to "%PORTABLE_GIT_DIR%" (no admin required)...
 if not defined BMAD_GIT_URL set "BMAD_GIT_URL=https://github.com/git-for-windows/git/releases/download/%BMAD_GIT_TAG%/PortableGit-%BMAD_GIT_FILE_VER%-64-bit.7z.exe"
@@ -352,6 +360,7 @@ if not exist "%PORTABLE_GIT_DIR%\cmd\git.exe" (
     rmdir /s /q "%PORTABLE_GIT_DIR%" >nul 2>&1
     exit /b 1
 )
+>"%PORTABLE_GIT_DIR%\.bmad-portablegit" echo managed-by-bmad-sync
 
 set "BMAD_GIT_EXE=%PORTABLE_GIT_DIR%\cmd\git.exe"
 set "PATH=%PORTABLE_GIT_DIR%\cmd;%PATH%"
@@ -580,6 +589,37 @@ for %%L in (A B C D E F G H I J K L M N O P Q R S T U V W X Y Z) do (
 goto :eof
 
 rem ----------------------------------------------------------------------------
+rem Helper: Canonicalize a directory path (resolves ., .., /, trailing slashes)
+rem ----------------------------------------------------------------------------
+:canonicalize_dir
+set "CD_VAL=%~1"
+for %%P in ("%~1") do set "CD_VAL=%%~fP"
+:canonicalize_dir_trim
+if "%CD_VAL:~-1%"=="\" if not "%CD_VAL%"=="\" if not "%CD_VAL:~-2%"==":\" (
+    set "CD_VAL=%CD_VAL:~0,-1%"
+    goto :canonicalize_dir_trim
+)
+set "%~2=%CD_VAL%"
+goto :eof
+
+rem ----------------------------------------------------------------------------
+rem Helper: Verify PortableGit destination is absent, empty, or bmad-sync owned
+rem ----------------------------------------------------------------------------
+:check_pgit_dest_safe
+set "CPDS_DIR=%~1"
+if not exist "%CPDS_DIR%" exit /b 0
+if "%BMAD_HAS_LEGACY_DIFF%"=="0" exit /b 0
+if not exist "%CPDS_DIR%\." goto :check_pgit_dest_unsafe
+if exist "%CPDS_DIR%\.bmad-portablegit" exit /b 0
+set "CPDS_HAS_ITEMS=0"
+dir /a /b "%CPDS_DIR%" 2>nul | findstr /r "." >nul && set "CPDS_HAS_ITEMS=1"
+if "%CPDS_HAS_ITEMS%"=="0" exit /b 0
+:check_pgit_dest_unsafe
+echo [bmad-template] ERROR: "%CPDS_DIR%" already exists and contains files not managed by bmad-sync. 1>&2
+echo [bmad-template] Choose an absent or dedicated directory for BMAD_PORTABLE_GIT_DIR and re-run bmad-sync. 1>&2
+exit /b 1
+
+rem ----------------------------------------------------------------------------
 rem Helper: Compare two file paths case-insensitively (handling 8.3 short paths)
 rem ----------------------------------------------------------------------------
 :is_same_path
@@ -614,18 +654,30 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ^
   "$src = $env:BMAD_MOVE_SRC; $dst = $env:BMAD_MOVE_DST;" ^
   "$parent = [System.IO.Path]::GetDirectoryName($dst);" ^
   "if ($parent -and -not (Test-Path -LiteralPath $parent)) { [void][System.IO.Directory]::CreateDirectory($parent) };" ^
-  "if (Test-Path -LiteralPath $dst) { Remove-Item -LiteralPath $dst -Recurse -Force };" ^
+  "if (Test-Path -LiteralPath $dst) {" ^
+  "  if (-not (Test-Path -LiteralPath $dst -PathType Container)) { throw 'Destination exists and is not a directory' };" ^
+  "  $marker = Join-Path $dst '.bmad-portablegit';" ^
+  "  $entries = @(Get-ChildItem -LiteralPath $dst -Force -ErrorAction Stop);" ^
+  "  if (($entries.Count -gt 0) -and -not (Test-Path -LiteralPath $marker)) { throw 'Destination is non-empty and not owned by bmad-sync' };" ^
+  "  Remove-Item -LiteralPath $dst -Recurse -Force" ^
+  "};" ^
   "$srcRoot = [System.IO.Path]::GetPathRoot($src); $dstRoot = [System.IO.Path]::GetPathRoot($dst);" ^
   "if ($srcRoot.Equals($dstRoot, [System.StringComparison]::OrdinalIgnoreCase)) {" ^
-  "  [System.IO.Directory]::Move($src, $dst)" ^
+  "  [System.IO.Directory]::Move($src, $dst);" ^
+  "  Set-Content -LiteralPath (Join-Path $dst '.bmad-portablegit') -Value 'managed-by-bmad-sync' -Encoding Ascii" ^
   "} else {" ^
   "  try {" ^
   "    Copy-Item -LiteralPath $src -Destination $dst -Recurse -Force;" ^
   "    if (-not (Test-Path -LiteralPath (Join-Path $dst 'cmd\git.exe'))) { throw 'Copied PortableGit missing cmd\git.exe' };" ^
+  "    Set-Content -LiteralPath (Join-Path $dst '.bmad-portablegit') -Value 'managed-by-bmad-sync' -Encoding Ascii" ^
+  "  } catch {" ^
+  "    if (Test-Path -LiteralPath $dst) { Remove-Item -LiteralPath $dst -Recurse -Force -ErrorAction SilentlyContinue };" ^
+  "    throw" ^
+  "  };" ^
+  "  try {" ^
   "    Remove-Item -LiteralPath $src -Recurse -Force" ^
   "  } catch {" ^
-  "    if ((Test-Path -LiteralPath $src) -and (Test-Path -LiteralPath $dst)) { Remove-Item -LiteralPath $dst -Recurse -Force -ErrorAction SilentlyContinue };" ^
-  "    throw" ^
+  "    Write-Host \"[bmad-template] Warning: PortableGit copied to '$dst', but could not remove all files in '$src' (files may be in use).\"" ^
   "  }" ^
   "}"
 if errorlevel 1 exit /b 1
