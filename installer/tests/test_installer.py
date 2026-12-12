@@ -4055,10 +4055,11 @@ class Program
             self.assertNotIn("-gm2", sfx_entries1[0].lower())
             self.assertIn(str(cache1 / "git" / "cmd"), _read_lines(upath_log1))
 
-            # Case 2: Recovery from failed v1.0.0 cache (stale <cache>\git + orphaned <cache>\PortableGit)
+            # Case 2: Recovery from failed managed cache (stale <cache>\git + orphaned <cache>\PortableGit)
             # Also exercises BMAD_GIT_URL override without BMAD_GIT_SHA256 warning branch
             cache2 = tmp_path / "cache-recover"
             (cache2 / "git").mkdir(parents=True)
+            (cache2 / "git" / ".bmad-portablegit").write_text("managed-by-bmad-sync\n", encoding="utf-8")
             (cache2 / "git" / "stale.tmp").write_text("stale partial", encoding="utf-8")
             (cache2 / "PortableGit" / "cmd").mkdir(parents=True)
             (cache2 / "PortableGit" / "cmd" / "git.exe").write_bytes(b"orphaned v1.0.0 git")
@@ -4279,6 +4280,7 @@ class Program
             (cache5b / "PortableGit").mkdir(parents=True)
             (cache5b / "PortableGit" / "keep.txt").write_text("keep-orphan", encoding="utf-8")
             (cache5b / "git").mkdir(parents=True)
+            (cache5b / "git" / ".bmad-portablegit").write_text("managed-by-bmad-sync\n", encoding="utf-8")
             (cache5b / "git" / "keep.txt").write_text("keep-git", encoding="utf-8")
             bin5b = tmp_path / "bin-sha-preserve"
             sfx_log5b = tmp_path / "sfx5b.log"
@@ -4611,6 +4613,30 @@ class Program
             self.assertTrue((owned11c / "cmd" / "git.exe").is_file())
             self.assertTrue((owned11c / ".bmad-portablegit").is_file())
             self.assertFalse((owned11c / "partial.tmp").exists())
+
+            # Case 11d: Unowned files inside %BMAD_CACHE_ROOT%\git are also rejected when BMAD_PORTABLE_GIT_DIR equals it
+            cache11d = tmp_path / "cache-occupied-same-legacy"
+            (cache11d / "git").mkdir(parents=True)
+            (cache11d / "git" / "user-file.txt").write_text("keep-same-legacy", encoding="utf-8")
+            bin11d = tmp_path / "bin-occupied-same-legacy"
+            sfx_log11d = tmp_path / "sfx11d.log"
+            upath_log11d = tmp_path / "upath11d.log"
+            p11d = _run_cmd_script(
+                dl_cmd,
+                "bootstrap",
+                "--no-shim",
+                env=_make_env(
+                    cache11d,
+                    bin11d,
+                    sfx_log11d,
+                    upath_log11d,
+                    BMAD_PORTABLE_GIT_DIR=str(cache11d / "git"),
+                ),
+            )
+            self.assertEqual(p11d.returncode, 1, msg=p11d.stdout + p11d.stderr)
+            self.assertIn("not managed by bmad-sync", p11d.stdout + p11d.stderr)
+            self.assertEqual((cache11d / "git" / "user-file.txt").read_text(encoding="utf-8"), "keep-same-legacy")
+            self.assertEqual(_read_lines(sfx_log11d), [])
 
             # Case 12: Cross-volume :move_dir_safe preserves complete destination when locked source removal fails
             cmd_text = BOOTSTRAP_CMD.read_text(encoding="utf-8")

@@ -608,7 +608,6 @@ rem ----------------------------------------------------------------------------
 :check_pgit_dest_safe
 set "CPDS_DIR=%~1"
 if not exist "%CPDS_DIR%" exit /b 0
-if "%BMAD_HAS_LEGACY_DIFF%"=="0" exit /b 0
 if not exist "%CPDS_DIR%\." goto :check_pgit_dest_unsafe
 if exist "%CPDS_DIR%\.bmad-portablegit" exit /b 0
 set "CPDS_HAS_ITEMS=0"
