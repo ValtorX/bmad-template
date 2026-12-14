@@ -431,29 +431,15 @@ if errorlevel 1 (
     exit /b 1
 )
 :origin_ready
-"%BMAD_GIT_EXE%" -C "%REPO_DIR%" -c core.longpaths=true fetch --prune origin
+"%BMAD_GIT_EXE%" -C "%REPO_DIR%" -c core.longpaths=true fetch --force --prune --prune-tags --tags origin
 if errorlevel 1 (
     echo [bmad-template] ERROR: Failed to fetch updates from "%BMAD_REPO_URL%".
     echo [bmad-template] Re-run bmad-sync with --offline to use the cached copy.
     exit /b 1
 )
-set "CUR_BRANCH="
-for /f "delims=" %%B in ('""%%BMAD_GIT_EXE%%" -C "%%REPO_DIR%%" rev-parse --abbrev-ref HEAD" 2^>nul') do (
-    if not defined CUR_BRANCH set "CUR_BRANCH=%%B"
-)
-if /I "%CUR_BRANCH%"=="%BMAD_REPO_BRANCH%" goto :repo_pull_ff
 "%BMAD_GIT_EXE%" -C "%REPO_DIR%" -c core.longpaths=true checkout -B "%BMAD_REPO_BRANCH%" "origin/%BMAD_REPO_BRANCH%"
 if errorlevel 1 (
-    echo [bmad-template] ERROR: Failed to switch cached repo to branch "%BMAD_REPO_BRANCH%".
-    echo [bmad-template] Delete "%REPO_DIR%" and re-run bmad-sync for a clean refresh.
-    exit /b 1
-)
-goto :repo_ready
-
-:repo_pull_ff
-"%BMAD_GIT_EXE%" -C "%REPO_DIR%" -c core.longpaths=true pull --ff-only origin "%BMAD_REPO_BRANCH%"
-if errorlevel 1 (
-    echo [bmad-template] ERROR: Local cache "%REPO_DIR%" could not fast-forward.
+    echo [bmad-template] ERROR: Failed to update cached repo to branch "%BMAD_REPO_BRANCH%".
     echo [bmad-template] Delete "%REPO_DIR%" and re-run bmad-sync for a clean refresh.
     exit /b 1
 )
