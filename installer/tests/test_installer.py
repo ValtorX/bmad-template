@@ -3019,20 +3019,22 @@ class InstallerTests(unittest.TestCase):
             self.assertEqual(list(empty_cwd.iterdir()), [])
             self.assertFalse((bin_clone / "bmad-sync.cmd").exists())
 
-            # 3. Git pull non-fast-forward failure: actionable bmad-sync message (never bmad-setup)
+            # 3. Rewritten/divergent upstream history + moved tag resets cache cleanly; missing branch fails cleanly (never bmad-setup)
             remote_div = tmp_path / "remote-div"
             remote_div.mkdir()
             init_git_repo(remote_div)
             (remote_div / "file.txt").write_text("v1\n", encoding="utf-8")
             run_git(remote_div, "add", "file.txt")
             run_git(remote_div, "commit", "-m", "v1")
+            run_git(remote_div, "tag", "v0.1.0")
 
             cache_div = tmp_path / "cache-div"
             run_git(tmp_path, "clone", "--branch", "main", str(remote_div), str(cache_div / "repo"))
-            # Advance remote and create a divergent local commit in cache
+            # Advance remote, force-move v0.1.0, and create a divergent local commit in cache
             (remote_div / "file.txt").write_text("remote-v2\n", encoding="utf-8")
             run_git(remote_div, "add", "file.txt")
             run_git(remote_div, "commit", "-m", "remote-v2")
+            run_git(remote_div, "tag", "-f", "v0.1.0", "HEAD")
             run_git(cache_div / "repo", "config", "user.email", "test@example.com")
             run_git(cache_div / "repo", "config", "user.name", "Test User")
             (cache_div / "repo" / "file.txt").write_text("local-diverge\n", encoding="utf-8")
@@ -3050,13 +3052,35 @@ class InstallerTests(unittest.TestCase):
                 encoding="utf-8",
                 check=False,
             )
+            # Cache resets cleanly to remote-v2 and moved v0.1.0, then fails only because dummy remote lacks installer/install.py
+            self.assertEqual((cache_div / "repo" / "file.txt").read_text(encoding="utf-8"), "remote-v2\n")
+            self.assertEqual(
+                run_git(cache_div / "repo", "rev-parse", "v0.1.0").stdout.strip(),
+                run_git(remote_div, "rev-parse", "HEAD").stdout.strip(),
+            )
             self.assertNotEqual(p_div.returncode, 0, msg=p_div.stdout + p_div.stderr)
             combined_div = p_div.stdout + p_div.stderr
-            self.assertIn("could not fast-forward", combined_div)
+            self.assertIn("Installer script not found", combined_div)
             self.assertIn("bmad-sync", combined_div)
             self.assertNotIn("bmad-setup", combined_div.lower())
             self.assertEqual(list(empty_cwd.iterdir()), [])
             self.assertFalse((bin_div / "bmad-sync.cmd").exists())
+
+            # Missing remote branch produces actionable checkout failure message (never bmad-setup)
+            p_bad_br = subprocess.run(
+                ["cmd.exe", "/c", str(dl_cmd)],
+                cwd=str(empty_cwd),
+                env=dict(env_div, BMAD_REPO_BRANCH="nonexistent-branch"),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertNotEqual(p_bad_br.returncode, 0, msg=p_bad_br.stdout + p_bad_br.stderr)
+            combined_bad_br = p_bad_br.stdout + p_bad_br.stderr
+            self.assertIn("Failed to update cached repo to branch", combined_bad_br)
+            self.assertIn("bmad-sync", combined_bad_br)
+            self.assertNotIn("bmad-setup", combined_bad_br.lower())
 
             # 4. Python provisioning failure (assert distinct offline vs online branches)
             bin_py = tmp_path / "bin-py"
@@ -4221,14 +4245,17 @@ class Program
             # Proves CUR_ORIGIN matched BMAD_REPO_URL instead of silently falling through to remote set-url
             self.assertNotIn("Updating cached template origin URL", p4_rerun.stdout)
             self.assertNotIn("was unexpected at this time", p4_rerun.stderr)
-            self.assertIn("FETCH_HEAD", p4_rerun.stderr)
+            self.assertIn("Reset branch 'main'", p4_rerun.stderr)
             self.assertEqual(_read_lines(sfx_log4_rerun), [])
             self.assertEqual(_read_lines(upath_log4_rerun), [])
 
-            # Divergent commit on spaces+parens cache proves CUR_BRANCH matched main and hit :repo_pull_ff (not checkout -B)
+            # Divergent/rewritten commit + force-moved tag on spaces+parens cache resets cleanly to origin/main
+            run_git(remote_repo, "tag", "v0.1.0")
+            run_git(cache4 / "repo", "fetch", "--tags", "origin")
             (remote_repo / "advance.txt").write_text("remote-v2\n", encoding="utf-8")
             run_git(remote_repo, "add", "advance.txt")
             run_git(remote_repo, "commit", "-m", "remote-v2")
+            run_git(remote_repo, "tag", "-f", "v0.1.0", "HEAD")
             run_git(cache4 / "repo", "config", "user.email", "test@example.com")
             run_git(cache4 / "repo", "config", "user.name", "Test User")
             (cache4 / "repo" / "advance.txt").write_text("local-diverge\n", encoding="utf-8")
@@ -4249,8 +4276,13 @@ class Program
                     BMAD_GIT_SHA256="1" * 64,
                 ),
             )
-            self.assertNotEqual(p4_div.returncode, 0, msg=p4_div.stdout + p4_div.stderr)
-            self.assertIn("could not fast-forward", p4_div.stdout + p4_div.stderr)
+            self.assertEqual(p4_div.returncode, 0, msg=p4_div.stdout + p4_div.stderr)
+            self.assertIn("Bootstrap complete!", p4_div.stdout)
+            self.assertEqual((cache4 / "repo" / "advance.txt").read_text(encoding="utf-8"), "remote-v2\n")
+            self.assertEqual(
+                run_git(cache4 / "repo", "rev-parse", "v0.1.0").stdout.strip(),
+                run_git(remote_repo, "rev-parse", "HEAD").stdout.strip(),
+            )
             self.assertNotIn("Updating cached template origin URL", p4_div.stdout)
 
             # Case 5a: --offline with missing Git exits 1 before downloading
