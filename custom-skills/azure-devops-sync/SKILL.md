@@ -1,6 +1,6 @@
 ---
 name: azure-devops-sync
-description: Discover and sync BMad epics, standalone plans, forged briefs, and backlog stories/bugs with Human Touch Hours Story Points to Azure DevOps under explicitly confirmed parent work item(s), recording ADO metadata back in local frontmatter.
+description: Discover and sync BMad epics, standalone plans and specs, forged briefs, and backlog stories/bugs with Human Touch Hours Story Points to Azure DevOps under explicitly confirmed parent work item(s), recording ADO metadata back in local frontmatter.
 ---
 
 # Azure DevOps Work Item Sync
@@ -58,22 +58,46 @@ items too; `--unsynced-only` forces unsynced filtering):
 
 1. **Epics (`epic-N`):** `[[epic]]` tables in `_bmad-output/initiative-*/tickets/tickets.toml`
    (pass `--initiative <folder>` if an id appears in two initiatives) and `[[entry]]` tables in
-   `<epic folder>/tickets/tickets.toml`, enriched by matching `*-plan.md` files (frontmatter
-   `status` is authoritative; entries without a plan yet use `title`, `description`, and `verify`,
-   and skip markdown metadata write-back cleanly). Preserves `Story N.x — Title` titles,
+   `<epic folder>/tickets/tickets.toml`, enriched by matching leaf, `*-plan.md`, and
+   `*-result.md` files (a result or plan `status` is authoritative; entries with none of these
+   files use `title`, `description`, and `verify`, and skip markdown metadata write-back cleanly).
+   Preserves `Story N.x — Title` titles,
    `epic-N` / `story-N.x` tags, lettered IDs (`16.17b`, `10.p1`, `12.11p`), and `## Prior builds`
    supplement merging.
-2. **Standalone plans (`standalone`, `standalone-bugs`):** `initiative-*/plan-*.md` and (when
-   `--initiative` is omitted) v7.2.0 root-level pre-commitment plans `_bmad-output/plan-*.md`.
+2. **Standalone plans and specs (`standalone`, `standalone-bugs`):** `initiative-*/plan-*.md` and
+   `initiative-*/spec-*.md`, and (when `--initiative` is omitted) the same names at the output root
+   (`_bmad-output/plan-*.md`, `_bmad-output/spec-*.md`). `spec-<slug>.md` is item `<slug>`.
+   `plan-<slug>.md` and `spec-<slug>.md` in one folder make one item: the plan supplies the content,
+   the state comes from `plan-<slug>-result.md` or else `spec-<slug>-result.md`, and `ado_*` keys
+   the plan lacks are read from the spec. `--file` with any of these selects that item.
    Plans with `type: bugfix` / `type: bug` or `bug-*` naming group into `standalone-bugs`; all
    other plans group into `standalone`.
 3. **Unplanned forged briefs (`forged`):** `initiative-*/forge-<slug>/forge-<slug>.md` and (when
    `--initiative` is omitted) v7.2.0 root-level `_bmad-output/forge-<slug>/forge-<slug>.md`.
-   Excluded from default discovery when `plan-<slug>*.md` already exists at the same level so
-   planned work is not duplicated (still selectable explicitly via `--file`).
+   Excluded from default discovery when `plan-<slug>*.md` or `spec-<slug>*.md` already exists at
+   the same level so planned work is not duplicated (still selectable explicitly via `--file`).
 4. **Backlog stories & bugs (`backlog-stories`, `backlog-bugs`):** `_bmad-output/backlog/*.md`.
-   `<stem>.md` and `<stem>-plan.md` are paired into a single work item using `<stem>-plan.md` as
-   primary when both exist.
+   `<stem>.md`, `<stem>-plan.md`, and `<stem>-result.md` make a single work item. `<stem>-plan.md`
+   is primary when it exists, otherwise `<stem>.md`.
+
+### Result files (`*-result.md`)
+
+BMad v7.3.0 builds record their work in `*-result.md`. A result file is the receipt of a ticket,
+never a second item, when its `type` is not `story`, `spike`, or `bug` and it either names a known
+ticket in `ticket` (epic folders) or has a matching `<stem>.md` beside it (backlog, `spec-*`,
+`plan-*`, `forge-*`). Any other `*-result.md` is judged by its own name like any other file.
+
+- **State** comes from the result's `status`. A result without one leaves the ticket's status.
+  A result also wins over a legacy plan's status.
+- **Content** (title, description, acceptance criteria, `Synced from` source) comes from the
+  ticket, or from its legacy `*-plan.md`. An entry with no leaf file uses the entry's `title`,
+  `description`, and `verify`, unless the result holds its own Intent or Requirements.
+- **Metadata:** `ado_*` keys are read from the primary file first, then the result, and written back
+  to the primary file, so an item synced before its build keeps its work item. The primary file is
+  the legacy `*-plan.md` when one exists, otherwise the ticket. Keys missing from a backlog plan are
+  also read from `<stem>.md`; for an epic entry with a plan, the leaf ticket is not read. An entry
+  with neither plan nor leaf file records them in the result.
+- `--file` accepts the ticket, the result, or both, and selects the same single item as discovery.
 
 Both v7.0/v7.1 sections (`## Story` / `## Intent`, `## Acceptance Criteria`, `## Tasks & Acceptance`)
 and v7.2.0 sections (`## Description`, EARS `## Requirements` with optional `## Verification` GFM
@@ -209,8 +233,9 @@ acceptance criteria, state, and tags reconciled as well. The default points fiel
 - The live `--dry-run` printed every confirmed parent ID, parent title, project, work item type,
   resolved assignee/sprint/area path for created items, and planned metadata write without
   modifying local files.
-- Supplemental specs, paired backlog files (`<stem>.md` + `<stem>-plan.md`), and superseded
-  `forge-*.md` briefs did not produce duplicate work items.
+- Supplemental specs, paired backlog files (`<stem>.md` + `<stem>-plan.md` /
+  `<stem>-result.md`), result files, and superseded `forge-*.md` briefs did not produce duplicate
+  work items.
 - Live apply recorded `ado_work_item_id`, `ado_url`, and `ado_parent_id` in local YAML
   frontmatter without altering `<frozen-after-approval>` or file line endings.
 - A follow-up dry-run with `--include-synced` (or `--epic N`) reports `unchanged` for every item

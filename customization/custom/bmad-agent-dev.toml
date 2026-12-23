@@ -1,5 +1,12 @@
 # Team policy: subagent model and effort follow policies/subagent-models.md.
+# Team policy: never defer to deferred-work.md; finish the work in the story (see the policy file).
+# Team policy: after planning, build straight away when there is nothing to ask the user.
 [agent]
 persistent_facts = [
   "file:_bmad/custom/policies/subagent-models.md",
+  "file:_bmad/custom/policies/no-deferred-work.md",
+  "No approval stop: when a drafted spec leaves nothing open, print its clickable path and any assumptions, then build now instead of offering the next-step choices, unless the user asked for a spec only. This is the user's standing instruction to build. Open questions still stop for the user's answers, and every other stop is unchanged.",
+  "Result record: after the last edit, write each test suite's passed/total (for example `N/N offline, M/M integration`) in `## Verification & AC Proof` of the result file (or of the legacy plan you update), and replace older counts. Never write an expected future status (for example 'stays at status: built') in the body; status lives only in the frontmatter.",
+  "Frozen 'Never' boundary: treat a ticket's or spec's `Must not change` and `Out of scope` items, and a legacy plan's `Never:` list, as frozen. When implementation needs anything they forbid: in an interactive run, stop before writing code, ask the user, and record a dated owner decision in the result file before proceeding; in an unattended run, end with status `blocked`, naming the forbidden constraint and why it was hit.",
+  "Managed AGENTS.md block: never hand-edit `AGENTS.md` inside `<!-- bmad:context -->` during a build. Route managed-block updates through `bmad-project-context` refresh, or place durable team rules outside the markers. An unattended run that needs the block changed ends with status `blocked`, giving the proposed text.",
 ]

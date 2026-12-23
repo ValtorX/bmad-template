@@ -1841,5 +1841,338 @@ class SyncStoriesToAdoTests(unittest.TestCase):
             self.assertIn("Root Forged Idea", buf_dry.getvalue())
 
 
+class ResultFileTests(unittest.TestCase):
+    """v7.3.0 builds record work in `*-result.md`; it is the receipt of a ticket, not a second item."""
+
+    PROOF = "## Verification & AC Proof\n\n| ID | Observed Result |\n| - | - |\n| REQ-01 | 4/4 |\n"
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.store = self.root / "_bmad-output"
+        self.initiative = self.store / "initiative-a"
+        self.epic = self.initiative / "tickets" / "epic-one" / "tickets"
+        self.backlog = self.store / "backlog"
+        self.epic.mkdir(parents=True)
+        self.backlog.mkdir()
+        (self.initiative / "tickets" / "tickets.toml").write_text(
+            '[[epic]]\nid = 1\nslug = "epic-one"\n', encoding="utf-8"
+        )
+        patcher = mock.patch.object(ado, "REPO_ROOT", self.root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _write(self, path: Path, frontmatter: str, body: str = "") -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"---\n{frontmatter}\n---\n{body}", encoding="utf-8")
+        return path
+
+    def _entry(self, **keys: str) -> None:
+        lines = "".join(f'{key} = "{value}"\n' for key, value in keys.items())
+        (self.epic / "tickets.toml").write_text(f"[[entry]]\nid = 1\n{lines}", encoding="utf-8")
+
+    def _discover(self) -> list:
+        return ado.discover_all_items(self.store)
+
+    def _only(self) -> object:
+        items = self._discover()
+        self.assertEqual(len(items), 1, msg=[item.source for item in items])
+        return items[0]
+
+    def _assert_file_selects(self, story, *paths: Path) -> None:
+        """`--file` with any of the paired files, or all of them, gives the item discovery gives."""
+        args = _make_args()
+        expected = (story.key, story.source, story.record_path, ado.build_desired(story, args))
+        for selection in [[path] for path in paths] + [list(paths), list(reversed(paths))]:
+            items = ado.collect_file_items([str(path) for path in selection], self.store)
+            names = [path.name for path in selection]
+            self.assertEqual(len(items), 1, msg=names)
+            got = items[0]
+            self.assertEqual((got.key, got.source, got.record_path, ado.build_desired(got, args)), expected, msg=names)
+
+    def test_epic_story_takes_state_from_result_and_content_from_leaf(self) -> None:
+        self._entry(title="Build API")
+        leaf = self._write(
+            self.epic / "story-build-api.md",
+            "id: 1\ntype: story\ntitle: Build API\nstatus: draft",
+            "## Description\n\nServe the API.\n\n## Requirements\n\n- REQ-01: shall answer.\n",
+        )
+        result = self._write(
+            self.epic / "story-build-api-result.md",
+            "title: Short\nticket: 1\nstatus: built",
+            "## Intent\n\nResult prose.\n\n" + self.PROOF,
+        )
+        story = self._only()
+        self.assertEqual(ado.map_state(story.status), "Resolved")
+        self.assertEqual(story.title, "Build API")
+        self.assertIn("Serve the API.", story.story_statement)
+        self.assertIn("REQ-01", story.acceptance_criteria)
+        self.assertNotIn("4/4", story.acceptance_criteria)
+        self.assertEqual(story.record_path, leaf)
+        self.assertTrue(story.source.endswith("story-build-api.md"))
+        self._assert_file_selects(story, leaf, result)
+
+        # A result without a status leaves the leaf's own.
+        self._write(result, "title: Short\nticket: 1", self.PROOF)
+        self.assertEqual(self._only().status, "draft")
+
+    def test_bare_entry_takes_state_from_result_and_content_from_entry(self) -> None:
+        self._entry(title="Bare entry", description="Entry description.", verify="Run it.")
+        result = self._write(
+            self.epic / "story-bare-entry-result.md", "title: Short\nticket: 1\nstatus: built", self.PROOF
+        )
+        story = self._only()
+        self.assertEqual(ado.map_state(story.status), "Resolved")
+        self.assertEqual(story.title, "Bare entry")
+        self.assertEqual(story.story_statement, "Entry description.")
+        self.assertEqual(story.acceptance_criteria, "Verify: Run it.")
+        self.assertEqual(story.record_path, result)
+        self.assertTrue(story.source.endswith("tickets/tickets.toml"))
+        self._assert_file_selects(story, result)
+
+        # A result that holds its own Intent or Requirements supplies them.
+        self._write(
+            result,
+            "title: Short\nticket: 1\nstatus: ready-for-dev",
+            "## Intent & Invariants\n\nOwn intent.\n\n## Requirements\n\n- REQ-09: own rule.\n\n" + self.PROOF,
+        )
+        story = self._only()
+        self.assertIn("Own intent.", story.story_statement)
+        self.assertIn("REQ-09", story.acceptance_criteria)
+        self.assertNotIn("4/4", story.acceptance_criteria)
+        self._assert_file_selects(story, result)
+
+    def test_backlog_pair_is_one_item(self) -> None:
+        base = self._write(
+            self.backlog / "bug-x.md",
+            "title: Crash\ntype: bug\nstatus: draft",
+            "## Description\n\nIt crashes.\n\n## Acceptance Criteria\n\n- BUG-01: no crash.\n",
+        )
+        result = self._write(self.backlog / "bug-x-result.md", "ticket: bug-x\nstatus: built", self.PROOF)
+        story = self._only()
+        self.assertEqual((story.key, story.group, story.record_path), ("bug-x", "backlog-bugs", base))
+        self.assertEqual(ado.map_state(story.status), "Resolved")
+        self.assertIn("It crashes.", story.story_statement)
+        self.assertIn("BUG-01", story.acceptance_criteria)
+        self.assertNotIn("4/4", story.acceptance_criteria)
+        self._assert_file_selects(story, base, result)
+
+        # With a legacy plan too, the plan stays primary and the result sets the state.
+        plan = self._write(self.backlog / "bug-x-plan.md", "title: Crash\nstatus: in-progress", "## Intent\nFix.\n")
+        story = self._only()
+        self.assertEqual((story.record_path, story.status), (plan, "built"))
+        self._assert_file_selects(story, base, plan, result)
+
+    def test_ticket_whose_own_name_ends_in_result_is_its_own_item(self) -> None:
+        self._write(self.backlog / "story-show.md", "title: Show\ntype: story")
+        self._write(self.backlog / "story-show-result.md", "title: Show result\ntype: story\nstatus: built")
+        by_key = {item.key: item for item in self._discover()}
+        self.assertEqual(sorted(by_key), ["story-show", "story-show-result"])
+        self.assertEqual(by_key["story-show"].status, "")
+        items = ado.collect_file_items([str(self.backlog / "story-show-result.md")], self.store)
+        self.assertEqual([item.key for item in items], ["story-show-result"])
+
+        # The same holds for an epic leaf.
+        (self.epic / "tickets.toml").write_text('[[entry]]\nid = 1\ntitle = "Show result"\n', encoding="utf-8")
+        leaf = self._write(self.epic / "story-show-result.md", "id: 1\ntype: story\ntitle: Show result")
+        epic_story = ado.collect_stories(self.store, 1)[0]
+        self.assertEqual(epic_story.record_path, leaf)
+
+    def test_synced_ticket_gaining_a_result_updates_the_same_item(self) -> None:
+        self._entry(title="Build API")
+        leaf = self._write(
+            self.epic / "story-build-api.md", "id: 1\ntype: story\ntitle: Build API", "## Description\n\nServe.\n"
+        )
+        client = FakeAdoClient()
+        args = _make_args(parent_id=4000)
+        with redirect_stdout(io.StringIO()):
+            ado.sync(client, self._discover(), args, [4000])
+        work_item_id = self._only().ado_work_item_id
+        self.assertIsNotNone(work_item_id)
+
+        result = self._write(self.epic / "story-build-api-result.md", "ticket: 1\nstatus: built", self.PROOF)
+        story = self._only()
+        self.assertEqual((story.ado_work_item_id, story.record_path), (work_item_id, leaf))
+        client.calls.clear()
+        with redirect_stdout(io.StringIO()):
+            ado.sync(client, [story], args, [4000])
+        self.assertEqual([(kind, payload[0]) for kind, payload in client.calls], [("update", work_item_id)])
+        self.assertEqual(client.items[work_item_id]["fields"]["System.State"], "Resolved")
+        self.assertIn(f"ado_work_item_id: {work_item_id}", leaf.read_text(encoding="utf-8"))
+        self.assertNotIn("ado_", result.read_text(encoding="utf-8"))
+
+    def test_ids_only_on_the_result_are_written_back_to_the_ticket(self) -> None:
+        base = self._write(self.backlog / "bug-x.md", "title: Crash\ntype: bug", "## Description\n\nIt crashes.\n")
+        self._write(
+            self.backlog / "bug-x-result.md", "ticket: bug-x\nstatus: built\nado_work_item_id: 91", self.PROOF
+        )
+        story = self._only()
+        self.assertEqual((story.ado_work_item_id, story.record_path), (91, base))
+        self.assertTrue(story.ado_metadata_from_secondary)
+
+        # Ids on the ticket win over ids on the result.
+        self._write(base, "title: Crash\ntype: bug\nado_work_item_id: 7")
+        self.assertEqual(self._only().ado_work_item_id, 7)
+
+    def test_standalone_spec_with_and_without_result_is_one_item(self) -> None:
+        for directory in (self.store, self.initiative):
+            with self.subTest(directory=directory.name):
+                spec = self._write(
+                    directory / "spec-x.md",
+                    "title: Spec X",
+                    "## Intent & Invariants\n\nDo X.\n\n## Requirements\n\n- REQ-01: do it.\n",
+                )
+                self._write(directory / "forge-x" / "forge-x.md", "title: Forged X")
+                story = self._only()
+                self.assertEqual((story.key, story.group, story.record_path), ("x", "standalone", spec))
+                self._assert_file_selects(story, spec)
+
+                result = self._write(directory / "spec-x-result.md", 'ticket: ""\nstatus: built', self.PROOF)
+                story = self._only()
+                self.assertEqual((story.key, story.record_path, story.status), ("x", spec, "built"))
+                self.assertIn("Do X.", story.story_statement)
+                self.assertNotIn("4/4", story.acceptance_criteria)
+                self._assert_file_selects(story, spec, result)
+                for path in (spec, result, directory / "forge-x" / "forge-x.md"):
+                    path.unlink()
+
+    def test_bare_bug_entry_is_created_as_a_bug(self) -> None:
+        self._entry(title="Crash", type="bug", description="It crashes.")
+        for with_result in (False, True):
+            with self.subTest(with_result=with_result):
+                if with_result:
+                    self._write(self.epic / "bug-crash-result.md", "ticket: 1\nstatus: built", self.PROOF)
+                client = FakeAdoClient()
+                with redirect_stdout(io.StringIO()):
+                    ado.sync(client, self._discover(), _make_args(parent_id=4000, no_write_metadata=True), [4000])
+                work_item_type, operations = client.calls[0][1]
+                paths = [op["path"] for op in operations]
+                self.assertEqual(work_item_type, "Bug")
+                self.assertIn(f"/fields/{ado.FIELD_REPRO_STEPS}", paths)
+                self.assertNotIn(f"/fields/{ado.FIELD_DESCRIPTION}", paths)
+
+    def test_bare_bug_synced_as_user_story_keeps_its_description_field(self) -> None:
+        self._entry(title="Crash", type="bug", description="It crashes.")
+        self._write(self.epic / "bug-crash-result.md", "ticket: 1\nstatus: built", self.PROOF)
+        client = FakeAdoClient()
+        client.add_existing_child(
+            4000, 6001, {"System.Title": "Story 1.1 \u2014 Crash", "System.Tags": "bmad; story-1.1; bmad-sync-old"}
+        )
+        with redirect_stdout(io.StringIO()):
+            ado.sync(client, self._discover(), _make_args(parent_id=4000), [4000])
+        self.assertEqual([(kind, payload[0]) for kind, payload in client.calls], [("update", 6001)])
+        paths = [op["path"] for op in client.calls[0][1][1]]
+        self.assertIn(f"/fields/{ado.FIELD_DESCRIPTION}", paths)
+        self.assertNotIn(f"/fields/{ado.FIELD_REPRO_STEPS}", paths)
+
+    def test_plan_and_spec_of_one_slug_are_one_item(self) -> None:
+        plan = self._write(self.initiative / "plan-x.md", "title: Plan X\nstatus: in-progress", "## Intent\nPlan.\n")
+        args = _make_args()
+        alone = self._only()
+        spec = self._write(
+            self.initiative / "spec-x.md",
+            "title: Spec X\nado_work_item_id: 55",
+            "## Intent & Invariants\n\nSpec.\n\n## Requirements\n\n- REQ-01: do it.\n",
+        )
+        story = self._only()
+        self.assertEqual((story.key, story.record_path, story.ado_work_item_id), ("x", plan, 55))
+        self.assertEqual(ado.build_desired(story, args), ado.build_desired(alone, args))
+        self._assert_file_selects(story, plan, spec)
+
+        spec_result = self._write(self.initiative / "spec-x-result.md", "status: built", self.PROOF)
+        story = self._only()
+        self.assertEqual((story.record_path, story.status), (plan, "built"))
+        self._assert_file_selects(story, plan, spec, spec_result)
+
+        plan_result = self._write(self.initiative / "plan-x-result.md", "status: done", self.PROOF)
+        story = self._only()
+        self.assertEqual((story.record_path, story.status), (plan, "done"))
+        self._assert_file_selects(story, plan, spec, plan_result, spec_result)
+
+    def test_spec_synced_under_its_old_tag_is_reused(self) -> None:
+        self._write(self.initiative / "spec-x.md", "title: Spec X", "## Intent\n\nDo X.\n")
+        for paired, points_only in ((False, False), (False, True), (True, False), (True, True)):
+            with self.subTest(paired=paired, points_only=points_only):
+                if paired:
+                    self._write(self.initiative / "plan-x.md", "title: Plan X", "## Intent\n\nPlan.\n")
+                client = FakeAdoClient()
+                client.add_existing_child(
+                    4000, 6001, {"System.Title": "Spec X", "System.Tags": "bmad; standalone; bmad-item-spec-x"}
+                )
+                story = self._only()
+                story.points = 3
+                args = _make_args(parent_id=4000, points_only=points_only, no_write_metadata=True)
+                with redirect_stdout(io.StringIO()):
+                    ado.sync(client, [story], args, [4000])
+                self.assertEqual([(kind, payload[0]) for kind, payload in client.calls], [("update", 6001)])
+
+    def test_backlog_plan_result_belongs_to_the_plan_item(self) -> None:
+        plan = self._write(self.backlog / "bug-x-plan.md", "title: Crash\nstatus: in-progress", "## Intent\nFix.\n")
+        result = self._write(self.backlog / "bug-x-plan-result.md", "status: built", self.PROOF)
+        story = self._only()
+        self.assertEqual((story.key, story.record_path, story.status), ("bug-x", plan, "built"))
+        self._assert_file_selects(story, plan, result)
+
+    def test_backlog_names_that_differ_in_case_are_one_item(self) -> None:
+        base = self._write(self.backlog / "bug-X.md", "title: Crash\ntype: bug", "## Description\n\nIt crashes.\n")
+        result = self._write(self.backlog / "bug-x-result.md", "status: built", self.PROOF)
+        story = self._only()
+        self.assertEqual((story.record_path, story.status), (base, "built"))
+        self._assert_file_selects(story, base, result)
+
+    def test_failed_state_change_after_create_is_retried(self) -> None:
+        self._write(self.initiative / "plan-y.md", "title: Y\nstatus: built", "## Intent\nDo Y.\n")
+        client = FakeAdoClient()
+        args = _make_args(parent_id=4000)
+        with mock.patch.object(client, "update_work_item", side_effect=ado.AdoError("state rejected")):
+            with self.assertRaises(ado.AdoError), redirect_stdout(io.StringIO()):
+                ado.sync(client, self._discover(), args, [4000])
+        self.assertEqual(client.items[5000]["fields"]["System.State"], "New")
+
+        with redirect_stdout(io.StringIO()):
+            ado.sync(client, self._discover(), args, [4000])
+        self.assertEqual(client.items[5000]["fields"]["System.State"], "Resolved")
+        out = io.StringIO()
+        with redirect_stdout(out):
+            ado.sync(client, self._discover(), args, [4000])
+        self.assertIn("unchanged #5000", out.getvalue())
+
+    def test_non_markdown_backlog_file_is_a_clear_error(self) -> None:
+        notes = self.backlog / "notes.txt"
+        notes.write_text("x", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "No Markdown record"):
+            ado.collect_file_items([str(notes)], self.store)
+
+    def test_legacy_plan_only_items_and_digests_are_unchanged(self) -> None:
+        self._entry(title="Planned")
+        self._write(self.epic / "story-planned.md", "id: 1\ntype: story\ntitle: Planned", "## Description\n\nLeaf.\n")
+        self._write(
+            self.epic / "story-planned-plan.md",
+            "title: Planned\nticket: 1\nstatus: built",
+            "## Intent\nFrom plan.\n\n## Tasks & Acceptance\n**Acceptance Criteria:**\n- Plan AC.\n\n"
+            "## Verification\n- cmd\n",
+        )
+        self._write(
+            self.backlog / "bug-mem.md",
+            "title: Memory leak\ntype: bug\nado_work_item_id: 7",
+            "## Description\n\nLeaks.\n",
+        )
+        self._write(self.backlog / "bug-mem-plan.md", "title: Memory leak\nstatus: in-progress", "## Intent\nFix it.\n")
+        self._write(self.initiative / "plan-login.md", "title: Login\nstatus: done", "## Intent\nLog in.\n")
+
+        args = _make_args()
+        got = [(s.key, s.record_path.name, ado.build_desired(s, args)["hash"]) for s in self._discover()]
+        # Digests produced by the sync script before it learned about result files.
+        self.assertEqual(
+            got,
+            [
+                ("1.1", "story-planned-plan.md", "3c868a38ec63"),
+                ("login", "plan-login.md", "d0c0e348ab52"),
+                ("bug-mem", "bug-mem-plan.md", "3385ecd6d0b3"),
+            ],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

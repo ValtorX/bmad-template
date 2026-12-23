@@ -5,14 +5,24 @@ into Azure DevOps as child work items, and record ADO metadata back into local f
 
 Source of truth: the BMad v7 ticket tree under the store (default `_bmad-output/`).
   - Epic stories: `[[epic]]` in `initiative-*/tickets/tickets.toml` and `[[entry]]` tables
-    in `<epic folder>/tickets/tickets.toml`, enriched by matching `*-plan.md` files.
-  - Standalone plans: `initiative-*/plan-*.md` and (when `--initiative` is omitted) root-level
-    `plan-*.md` directly under the store (grouped into `standalone` / `standalone-bugs`).
+    in `<epic folder>/tickets/tickets.toml`, enriched by matching leaf, `*-plan.md`, and
+    `*-result.md` files.
+  - Standalone plans and specs: `initiative-*/plan-*.md` and `spec-*.md`, and (when `--initiative`
+    is omitted) the same names directly under the store (grouped into `standalone` /
+    `standalone-bugs`). `plan-<slug>.md` and `spec-<slug>.md` in one folder make one item, with
+    the plan primary.
   - Unplanned forged briefs: `initiative-*/forge-<slug>/forge-<slug>.md` and (when `--initiative`
-    is omitted) root-level `forge-<slug>/forge-<slug>.md` when no `plan-<slug>*.md` exists at
-    the same level (grouped into `forged`).
-  - Backlog items: `backlog/*.md`, pairing `<stem>.md` and `<stem>-plan.md` into one item
-    with `<stem>-plan.md` as primary (grouped into `backlog-stories` / `backlog-bugs`).
+    is omitted) root-level `forge-<slug>/forge-<slug>.md` when no `plan-<slug>*.md` or
+    `spec-<slug>*.md` exists at the same level (grouped into `forged`).
+  - Backlog items: `backlog/*.md`, pairing `<stem>.md`, `<stem>-plan.md`, and `<stem>-result.md`
+    into one item (grouped into `backlog-stories` / `backlog-bugs`).
+
+Result files (`*-result.md`): a result file is the receipt of a ticket, not an item of its own,
+when its `type` is not `story`, `spike`, or `bug` and it either names a known ticket in `ticket`
+(epic folders) or has a matching `<stem>.md` beside it (backlog, `spec-*`, `plan-*`, `forge-*`).
+The receipt sets the state. The ticket (or its `*-plan.md`, when one exists) stays the primary
+file, so the description, acceptance criteria, source, and metadata write-back path do not change
+when a receipt appears. `ado_*` keys are read from the primary file first, then the receipt.
 
 Default discovery (`--discover` or sync without `--epic`/`--file`) finds items whose local
 record is missing `ado_work_item_id` in YAML frontmatter, grouped logically so the user can
@@ -691,6 +701,8 @@ class Story:
     ado_url: str = ""
     ado_parent_id: int | None = None
     ado_metadata_from_secondary: bool = False
+    # The tag `--file spec-<slug>.md` gave a spec before specs were keyed `<slug>`.
+    legacy_item_tag: str = ""
 
     def __post_init__(self) -> None:
         if not self.group:
@@ -1094,6 +1106,60 @@ def _append_supplement(story: Story, raw_text: str, label: str, source: str) -> 
         )
 
 
+_RESULT_SUFFIX = "-result.md"
+_LEAF_TYPES = ("story", "spike", "bug")
+
+
+def _read_record(path: Path) -> str:
+    return path.read_text(encoding="utf-8").replace("\r\n", "\n").lstrip("\ufeff")
+
+
+def _is_result_file(path: Path) -> bool:
+    """A `*-result.md` record. One whose `type` is a ticket type is a ticket that happens to be named so."""
+    if not path.name.lower().endswith(_RESULT_SUFFIX) or not path.is_file():
+        return False
+    return _frontmatter_value(_read_record(path), "type").strip().lower() not in _LEAF_TYPES
+
+
+def _receipt_stem(path: Path) -> str | None:
+    """The stem of the `<stem>.md` beside `path` that `path` is the result of, else None."""
+    if not _is_result_file(path):
+        return None
+    stem = path.name[: -len(_RESULT_SUFFIX)]
+    return stem if path.with_name(f"{stem}.md").is_file() else None
+
+
+def _receipt_beside(ticket_path: Path) -> Path | None:
+    """The result file of a standalone ticket, spec, plan, or forged brief."""
+    candidate = ticket_path.with_name(f"{ticket_path.stem}{_RESULT_SUFFIX}")
+    return candidate if _is_result_file(candidate) else None
+
+
+def _fill_ado_from_companion(story: Story, companion_text: str) -> None:
+    """Take `ado_*` keys the primary record lacks from a paired file, never mixing two work items."""
+    work_item_id, ado_url, parent_id = _read_ado_frontmatter(companion_text)
+    if story.ado_work_item_id is None and work_item_id is not None:
+        story.ado_work_item_id = work_item_id
+        story.ado_metadata_from_secondary = True
+    if work_item_id is None or story.ado_work_item_id is None or work_item_id == story.ado_work_item_id:
+        if not story.ado_url and ado_url:
+            story.ado_url = ado_url
+            story.ado_metadata_from_secondary = True
+        if story.ado_parent_id is None and parent_id is not None:
+            story.ado_parent_id = parent_id
+            story.ado_metadata_from_secondary = True
+
+
+def _apply_receipt(story: Story, receipt: Path) -> None:
+    """The result file sets the state; a result without a status leaves the ticket's own."""
+    text = _read_record(receipt)
+    status = _frontmatter_value(text, "status").strip().lower()
+    if status:
+        story.status = status
+    if receipt != story.record_path:
+        _fill_ado_from_companion(story, text)
+
+
 def parse_plan_file(path: Path, epic: int, number: str, fallback_title: str, store: Path | None = None) -> Story:
     raw_text = path.read_text(encoding="utf-8").replace("\r\n", "\n").lstrip("\ufeff")
     source = _relative_source(path, store)
@@ -1160,8 +1226,13 @@ def parse_standalone_file(
     slug: str,
     store: Path | None = None,
     secondary_path: Path | None = None,
+    receipt_path: Path | None = None,
 ) -> Story:
-    """Parse a standalone plan, forged brief, or backlog item (with optional paired companion)."""
+    """Parse a standalone plan or spec, forged brief, or backlog item.
+
+    `secondary_path` is a paired companion whose content fills gaps; `receipt_path` is a result
+    file, which only sets the state and supplies `ado_*` keys the other files lack.
+    """
     raw_text = path.read_text(encoding="utf-8").replace("\r\n", "\n").lstrip("\ufeff")
     body = _strip_frontmatter(raw_text).strip()
 
@@ -1189,19 +1260,6 @@ def parse_standalone_file(
         record_type = "bug" if slug.lower().startswith("bug-") else "story"
 
     ado_id, ado_url, ado_parent_id = _read_ado_frontmatter(raw_text)
-    ado_from_secondary = False
-    if sec_raw:
-        sec_ado_id, sec_ado_url, sec_ado_parent_id = _read_ado_frontmatter(sec_raw)
-        if ado_id is None and sec_ado_id is not None:
-            ado_id = sec_ado_id
-            ado_from_secondary = True
-        if sec_ado_id is None or ado_id is None or sec_ado_id == ado_id:
-            if not ado_url and sec_ado_url:
-                ado_url = sec_ado_url
-                ado_from_secondary = True
-            if ado_parent_id is None and sec_ado_parent_id is not None:
-                ado_parent_id = sec_ado_parent_id
-                ado_from_secondary = True
 
     statement = (
         _section(body, r"Story")
@@ -1259,7 +1317,7 @@ def parse_standalone_file(
     else:
         group = "standalone-bugs" if is_bug else "standalone"
 
-    return Story(
+    story = Story(
         epic=None,
         number=_normalize_slug(slug),
         title=title,
@@ -1276,8 +1334,12 @@ def parse_standalone_file(
         ado_work_item_id=ado_id,
         ado_url=ado_url,
         ado_parent_id=ado_parent_id,
-        ado_metadata_from_secondary=ado_from_secondary,
     )
+    if sec_raw:
+        _fill_ado_from_companion(story, sec_raw)
+    if receipt_path is not None:
+        _apply_receipt(story, receipt_path)
+    return story
 
 
 def find_epic_folder(store: Path, epic: int, initiative: str = "") -> Path:
@@ -1305,6 +1367,70 @@ def _is_epic_leaf_file(path: Path) -> bool:
     return low.endswith(".md") and not low.endswith("-plan.md") and low.startswith(_EPIC_LEAF_PREFIXES)
 
 
+def _epic_leaves(tickets_dir: Path) -> dict[str, Path]:
+    """Leaf ticket files of an epic folder, keyed by entry id."""
+    leaves: dict[str, Path] = {}
+    for path in sorted(p for p in tickets_dir.glob("*.md") if p.is_file() and _is_epic_leaf_file(p)):
+        text = _read_record(path)
+        if _is_result_file(path) and _frontmatter_value(text, "ticket").strip():
+            continue
+        leaf_id = _frontmatter_value(text, "id").strip().lower()
+        if leaf_id:
+            leaves[leaf_id] = path
+    return leaves
+
+
+def _epic_receipts(tickets_dir: Path, entry_ids: set[str], leaves: dict[str, Path]) -> dict[str, Path]:
+    """Result files of an epic folder, keyed by the entry id their `ticket` names (an id or a leaf stem)."""
+    stems = {path.stem.lower(): leaf_id for leaf_id, path in leaves.items()}
+    receipts: dict[str, Path] = {}
+    for path in sorted(tickets_dir.glob(f"*{_RESULT_SUFFIX}")):
+        if not _is_result_file(path):
+            continue
+        ticket = _frontmatter_value(_read_record(path), "ticket").strip().lower()
+        number = ticket if ticket in entry_ids else stems.get(ticket)
+        if number in entry_ids:
+            receipts[number] = path
+    return receipts
+
+
+def _story_from_entry_receipt(
+    receipt: Path, epic: int, number: str, title: str, description: str, verify: str, source: str, record_type: str
+) -> Story:
+    """An entry with no leaf file: its content, unless the result file holds its own Intent or Requirements."""
+    raw_text = _read_record(receipt)
+    # The proof table records what was run; it is never the acceptance criteria.
+    body = re.sub(
+        r"^##\s+Verification\s*&\s*AC\s+Proof\b[^\n]*\n.*?(?=^##\s|\Z)",
+        "",
+        _strip_frontmatter(raw_text),
+        flags=re.MULTILINE | re.DOTALL | re.IGNORECASE,
+    )
+    intent = _section(body, r"Story") or _section(body, r"Intent") or _section(body, r"Description")
+    has_criteria = any(
+        _section(body, pattern) for pattern in (r"Requirements", r"Acceptance Criteria", r"Tasks\s*&\s*Acceptance")
+    )
+    acceptance = _acceptance_criteria(body) if has_criteria else ""
+    ado_id, ado_url, ado_parent_id = _read_ado_frontmatter(raw_text)
+    return Story(
+        epic=epic,
+        number=number,
+        title=title or _frontmatter_value(raw_text, "title") or receipt.stem,
+        status="",
+        story_statement=intent or description,
+        context=_context_sections(body) if intent or has_criteria else "",
+        acceptance_criteria=acceptance or (f"Verify: {verify}" if verify else ""),
+        source=source,
+        kind="epic",
+        group=f"epic-{epic}",
+        record_type=record_type,
+        record_path=receipt,
+        ado_work_item_id=ado_id,
+        ado_url=ado_url,
+        ado_parent_id=ado_parent_id,
+    )
+
+
 def _collect_epic_folder_stories(folder: Path, epic: int, store: Path) -> list[Story]:
     tickets_dir = folder / "tickets"
     tickets_toml = tickets_dir / "tickets.toml"
@@ -1318,43 +1444,46 @@ def _collect_epic_folder_stories(folder: Path, epic: int, store: Path) -> list[S
         if ticket:
             plans[ticket] = path
 
-    leaves: dict[str, Path] = {}
-    for path in sorted(p for p in tickets_dir.glob("*.md") if p.is_file() and _is_epic_leaf_file(p)):
-        leaf_id = _frontmatter_value(path.read_text(encoding="utf-8").lstrip("\ufeff"), "id").strip().lower()
-        if leaf_id:
-            leaves[leaf_id] = path
+    leaves = _epic_leaves(tickets_dir)
+    receipts = _epic_receipts(tickets_dir, {str(entry["id"]).lower() for entry in entries}, leaves)
 
     stories: list[Story] = []
     for entry in entries:
         number = str(entry["id"]).lower()
         title = str(entry.get("title", "")).strip()
         plan = plans.get(number)
-        if plan is not None:
-            stories.append(parse_plan_file(plan, epic, number, title, store=store))
-            continue
         leaf = leaves.get(number)
-        if leaf is not None:
-            raw_text = leaf.read_text(encoding="utf-8").replace("\r\n", "\n").lstrip("\ufeff")
-            story = _story_from_text(raw_text, epic, number, _relative_source(leaf, store), title)
-            story.record_path = leaf
-            stories.append(story)
-            continue
+        receipt = receipts.get(number)
+        description = str(entry.get("description", "")).strip()
         verify = str(entry.get("verify", "")).strip()
-        stories.append(
-            Story(
+        entry_type = str(entry.get("type", "")).strip().lower()
+        if plan is not None:
+            story = parse_plan_file(plan, epic, number, title, store=store)
+        elif leaf is not None:
+            story = _story_from_text(_read_record(leaf), epic, number, _relative_source(leaf, store), title)
+            story.record_path = leaf
+        elif receipt is not None:
+            story = _story_from_entry_receipt(
+                receipt, epic, number, title, description, verify, _relative_source(tickets_toml, store), entry_type
+            )
+        else:
+            story = Story(
                 epic=epic,
                 number=number,
                 title=title,
                 status="",
-                story_statement=str(entry.get("description", "")).strip(),
+                story_statement=description,
                 context="",
                 acceptance_criteria=f"Verify: {verify}" if verify else "",
                 source=_relative_source(tickets_toml, store),
                 kind="epic",
                 group=f"epic-{epic}",
+                record_type=entry_type,
                 record_path=None,
             )
-        )
+        if receipt is not None:
+            _apply_receipt(story, receipt)
+        stories.append(story)
     return stories
 
 
@@ -1370,6 +1499,81 @@ def _initiative_dirs(store: Path, initiative: str = "") -> list[Path]:
             raise LookupError(f"Initiative '{initiative}' not found under {store}.")
         return [candidate]
     return sorted(p for p in store.glob("initiative-*") if p.is_dir())
+
+
+def _standalone_slug(stem: str) -> str:
+    low = stem.lower()
+    for prefix in ("plan-", "spec-"):
+        if low.startswith(prefix):
+            return stem[len(prefix) :]
+    if low.endswith("-plan"):
+        return stem[: -len("-plan")]
+    return stem
+
+
+def _markdown_files(directory: Path) -> dict[str, Path]:
+    """Markdown files by lowercase name, so a pair whose names differ only in case still joins."""
+    return {p.name.lower(): p for p in directory.glob("*.md") if p.is_file()}
+
+
+def _plan_and_spec(path: Path) -> tuple[Path, Path | None]:
+    """(`plan-<slug>.md`, `spec-<slug>.md`) when `path` is one of such a pair, else (`path`, None)."""
+    prefix, rest = path.name[:5].lower(), path.name[5:].lower()
+    if prefix in ("plan-", "spec-"):
+        files = _markdown_files(path.parent)
+        plan, spec = files.get(f"plan-{rest}"), files.get(f"spec-{rest}")
+        if plan is not None and spec is not None:
+            return plan, spec
+    return path, None
+
+
+def _standalone_item(path: Path, store: Path) -> Story:
+    """One item from a standalone plan or spec, its paired spec, and its result file."""
+    primary, spec = _plan_and_spec(path)
+    story = parse_standalone_file(primary, kind="standalone", slug=_standalone_slug(primary.stem), store=store)
+    receipt = _receipt_beside(primary)
+    spec_stem = (spec or primary).stem
+    if spec_stem.lower().startswith("spec-"):
+        story.legacy_item_tag = f"{ITEM_TAG_PREFIX}{_normalize_slug(spec_stem)}"
+    if spec is not None:
+        # The plan keeps its content; the spec only supplies `ado_*` keys the plan lacks.
+        _fill_ado_from_companion(story, _read_record(spec))
+        receipt = receipt or _receipt_beside(spec)
+    if receipt is not None:
+        _apply_receipt(story, receipt)
+    return story
+
+
+def _backlog_stem(path: Path) -> str:
+    """The ticket stem a backlog file belongs to."""
+    stem = path.stem
+    if _is_result_file(path):
+        ticket = path.name[: -len(_RESULT_SUFFIX)]
+        files = _markdown_files(path.parent)
+        # A legacy plan with no ticket file beside it is the ticket the result belongs to.
+        if any(f"{ticket}{suffix}".lower() in files for suffix in (".md", "-plan.md")):
+            stem = ticket
+    # A plan, and the result of a plan, belong to the plan's ticket.
+    return stem[: -len("-plan")] if stem.lower().endswith("-plan") else stem
+
+
+def _backlog_item(backlog_dir: Path, stem: str, store: Path) -> Story:
+    """One item from `<stem>.md`, `<stem>-plan.md`, and `<stem>-result.md`, whichever exist."""
+    files = _markdown_files(backlog_dir)
+    base = files.get(f"{stem}.md".lower())
+    plan = files.get(f"{stem}-plan.md".lower())
+    results = [files.get(f"{name}{_RESULT_SUFFIX}".lower()) for name in (stem, f"{stem}-plan")]
+    primary = plan or base
+    if primary is None:
+        raise ValueError(f"No Markdown record `{stem}.md` or `{stem}-plan.md` in {backlog_dir}; pass a `.md` file.")
+    return parse_standalone_file(
+        primary,
+        kind="backlog",
+        slug=stem,
+        store=store,
+        secondary_path=base if plan is not None else None,
+        receipt_path=next((r for r in results if r is not None and r != primary and _is_result_file(r)), None),
+    )
 
 
 def discover_all_items(store: Path, initiative: str = "") -> list[Story]:
@@ -1406,35 +1610,44 @@ def discover_all_items(store: Path, initiative: str = "") -> list[Story]:
     for epic_id, folder in sorted(epic_records, key=lambda pair: (pair[0], str(pair[1]))):
         items.extend(_collect_epic_folder_stories(folder, epic_id, store))
 
-    # 2. Standalone plans (initiative-*/plan-*.md and root plan-*.md) and 3. Unplanned forged briefs
+    # 2. Standalone plans and specs (initiative-* and root plan-*.md / spec-*.md) and 3. Unplanned forged briefs
     standalone_items: list[Story] = []
     forged_items: list[Story] = []
     precommitment_dirs = list(initiatives)
     if not initiative:
         precommitment_dirs.append(store)
     for scan_dir in precommitment_dirs:
-        plan_paths = sorted(p for p in scan_dir.glob("plan-*.md") if p.is_file())
+        plan_paths = sorted(
+            p for pattern in ("plan-*.md", "spec-*.md") for p in scan_dir.glob(pattern) if p.is_file()
+        )
         plan_names_lower = [p.name.lower() for p in plan_paths]
 
         for plan_path in plan_paths:
-            slug = plan_path.stem
-            if slug.lower().startswith("plan-"):
-                slug = slug[len("plan-") :]
-            standalone_items.append(
-                parse_standalone_file(plan_path, kind="standalone", slug=slug, store=store)
-            )
+            # A result file, or a spec listed through its plan, is not an item of its own.
+            if _receipt_stem(plan_path) is not None or _plan_and_spec(plan_path)[0] != plan_path:
+                continue
+            standalone_items.append(_standalone_item(plan_path, store))
 
         for forge_path in sorted(p for p in scan_dir.glob("forge-*/forge-*.md") if p.is_file()):
+            if _receipt_stem(forge_path) is not None:
+                continue
             stem = forge_path.stem.lower()
             raw_slug = stem[len("forge-") :] if stem.startswith("forge-") else stem
             superseded = any(
-                name == f"plan-{raw_slug}.md" or name.startswith(f"plan-{raw_slug}-")
+                name == f"{prefix}{raw_slug}.md" or name.startswith(f"{prefix}{raw_slug}-")
+                for prefix in ("plan-", "spec-")
                 for name in plan_names_lower
             )
             if superseded:
                 continue
             forged_items.append(
-                parse_standalone_file(forge_path, kind="forged", slug=f"forge-{raw_slug}", store=store)
+                parse_standalone_file(
+                    forge_path,
+                    kind="forged",
+                    slug=f"forge-{raw_slug}",
+                    store=store,
+                    receipt_path=_receipt_beside(forge_path),
+                )
             )
 
     # Order standalone before standalone-bugs for clean grouping
@@ -1442,37 +1655,15 @@ def discover_all_items(store: Path, initiative: str = "") -> list[Story]:
     items.extend(s for s in standalone_items if s.group == "standalone-bugs")
     items.extend(forged_items)
 
-    # 4. Backlog items (paired <stem>.md + <stem>-plan.md -> single item with -plan.md primary)
+    # 4. Backlog items (<stem>.md, <stem>-plan.md, and <stem>-result.md -> single item)
     backlog_dir = store / "backlog"
     if not initiative and backlog_dir.is_dir():
-        pairs: dict[str, dict[str, Any]] = {}
+        stems: dict[str, str] = {}
         for md_path in sorted(p for p in backlog_dir.glob("*.md") if p.is_file()):
-            name = md_path.name
-            if name.lower().endswith("-plan.md"):
-                stem = name[: -len("-plan.md")]
-                slot = pairs.setdefault(stem.lower(), {})
-                slot["plan"] = md_path
-                slot["stem"] = stem
-            else:
-                stem = name[: -len(".md")]
-                slot = pairs.setdefault(stem.lower(), {})
-                slot["base"] = md_path
-                slot.setdefault("stem", stem)
+            stem = _backlog_stem(md_path)
+            stems.setdefault(stem.lower(), stem)
 
-        backlog_items: list[Story] = []
-        for stem_key in sorted(pairs):
-            entry = pairs[stem_key]
-            primary = entry.get("plan") or entry["base"]
-            secondary = entry.get("base") if entry.get("plan") and entry.get("base") else None
-            backlog_items.append(
-                parse_standalone_file(
-                    primary,
-                    kind="backlog",
-                    slug=str(entry.get("stem") or stem_key),
-                    store=store,
-                    secondary_path=secondary,
-                )
-            )
+        backlog_items = [_backlog_item(backlog_dir, stems[key], store) for key in sorted(stems)]
 
         items.extend(s for s in backlog_items if s.group == "backlog-stories")
         items.extend(s for s in backlog_items if s.group == "backlog-bugs")
@@ -1492,11 +1683,16 @@ def _resolve_file_path(raw: str, store: Path) -> Path:
 
 
 def _try_load_epic_plan_file(path: Path, store: Path) -> Story | None:
-    """If `path` is an epic ticket plan or leaf file inside an initiative, load it with full epic metadata."""
+    """If `path` is an epic ticket plan, result, or leaf file inside an initiative, load it with full epic metadata."""
     resolved = path.resolve()
+    if resolved.parent.name != "tickets":
+        return None
     is_plan = resolved.name.lower().endswith("-plan.md")
-    is_leaf = _is_epic_leaf_file(resolved)
-    if resolved.parent.name != "tickets" or not (is_plan or is_leaf):
+    is_result = _is_result_file(resolved) and bool(
+        _frontmatter_value(_read_record(resolved), "ticket").strip()
+    )
+    is_leaf = not is_result and _is_epic_leaf_file(resolved)
+    if not (is_plan or is_result or is_leaf):
         return None
     epic_folder = resolved.parent.parent
     tickets_root = epic_folder.parent
@@ -1515,7 +1711,7 @@ def _try_load_epic_plan_file(path: Path, store: Path) -> Story | None:
     if epic_id is None:
         return None
     raw_text = resolved.read_text(encoding="utf-8").replace("\r\n", "\n").lstrip("\ufeff")
-    ticket = _frontmatter_value(raw_text, "ticket" if is_plan else "id").strip().lower()
+    ticket = _frontmatter_value(raw_text, "ticket" if is_plan or is_result else "id").strip().lower()
     if not ticket:
         return None
     fallback_title = ""
@@ -1526,6 +1722,15 @@ def _try_load_epic_plan_file(path: Path, store: Path) -> Story | None:
             if str(entry.get("id", "")).lower() == ticket:
                 fallback_title = str(entry.get("title", "")).strip()
                 break
+        # A ticket with a result file is built from all its files, exactly as discovery builds it.
+        leaves = _epic_leaves(resolved.parent)
+        receipts = _epic_receipts(resolved.parent, {str(entry.get("id", "")).lower() for entry in entries}, leaves)
+        number = next((n for n, p in receipts.items() if p == resolved), None) if is_result else ticket
+        if number in receipts:
+            stories = _collect_epic_folder_stories(epic_folder, epic_id, store)
+            return next((story for story in stories if story.number == number), None)
+    if is_result:
+        return None  # names no known ticket, so it is an item of its own
     if is_plan:
         return parse_plan_file(resolved, epic_id, ticket, fallback_title or resolved.stem, store=store)
     for plan_cand in sorted(resolved.parent.glob("*-plan.md")):
@@ -1550,31 +1755,13 @@ def collect_file_items(file_args: Sequence[str], store: Path) -> list[Story]:
     for raw in file_args:
         resolved = _resolve_file_path(raw, store)
 
-        # Backlog pair handling: pair <stem>.md + <stem>-plan.md with -plan.md as primary.
+        # Backlog: any of <stem>.md, <stem>-plan.md, <stem>-result.md selects the whole item.
         if resolved.parent == backlog_dir:
-            name = resolved.name
-            if name.lower().endswith("-plan.md"):
-                stem = name[: -len("-plan.md")]
-                primary = resolved
-                base_candidate = resolved.with_name(f"{stem}.md")
-                secondary = base_candidate if base_candidate.is_file() else None
-            else:
-                stem = name[: -len(".md")] if name.lower().endswith(".md") else resolved.stem
-                plan_candidate = resolved.with_name(f"{stem}-plan.md")
-                if plan_candidate.is_file():
-                    primary = plan_candidate
-                    secondary = resolved
-                else:
-                    primary = resolved
-                    secondary = None
-            if primary in seen_paths:
+            story = _backlog_item(backlog_dir, _backlog_stem(resolved), store)
+            if story.record_path in seen_paths:
                 continue
-            seen_paths.add(primary)
-            stories.append(
-                parse_standalone_file(
-                    primary, kind="backlog", slug=stem, store=store, secondary_path=secondary
-                )
-            )
+            seen_paths.add(story.record_path)
+            stories.append(story)
             continue
 
         if resolved in seen_paths:
@@ -1590,20 +1777,33 @@ def collect_file_items(file_args: Sequence[str], store: Path) -> list[Story]:
             stories.append(epic_story)
             continue
 
-        if resolved.parent.name.lower().startswith("forge-") and resolved.name.lower().startswith("forge-"):
-            stem = resolved.stem.lower()
-            raw_slug = stem[len("forge-") :] if stem.startswith("forge-") else stem
-            stories.append(
-                parse_standalone_file(resolved, kind="forged", slug=f"forge-{raw_slug}", store=store)
-            )
-            continue
+        forged = resolved.parent.name.lower().startswith("forge-") and resolved.name.lower().startswith("forge-")
 
-        slug = resolved.stem
-        if slug.lower().startswith("plan-"):
-            slug = slug[len("plan-") :]
-        elif slug.lower().endswith("-plan"):
-            slug = slug[: -len("-plan")]
-        stories.append(parse_standalone_file(resolved, kind="standalone", slug=slug, store=store))
+        # The result file of a spec, plan, or forged brief selects that item.
+        ticket_path = resolved
+        ticket_stem = _receipt_stem(resolved)
+        if ticket_stem is not None and (forged or ticket_stem.lower().startswith(("plan-", "spec-"))):
+            ticket_path = resolved.with_name(f"{ticket_stem}.md")
+        if not forged:
+            ticket_path = _plan_and_spec(ticket_path)[0]
+        if ticket_path != resolved:
+            if ticket_path in seen_paths:
+                continue
+            seen_paths.add(ticket_path)
+
+        if not forged:
+            stories.append(_standalone_item(ticket_path, store))
+            continue
+        stem = ticket_path.stem.lower()
+        stories.append(
+            parse_standalone_file(
+                ticket_path,
+                kind="forged",
+                slug=f"forge-{stem[len('forge-') :]}",
+                store=store,
+                receipt_path=_receipt_beside(ticket_path),
+            )
+        )
 
     return stories
 
@@ -1920,12 +2120,14 @@ def _format_create_fields_summary(
     return ", ".join(parts)
 
 
-def build_desired(story: Story, args: argparse.Namespace) -> dict[str, Any]:
+def build_desired(story: Story, args: argparse.Namespace, existing_type: str = "") -> dict[str, Any]:
     description = markdown_to_html(story.description_markdown(include_context=not args.no_context))
     acceptance = markdown_to_html(story.acceptance_criteria) if story.acceptance_criteria else ""
     state = map_state(story.status) if not args.no_state else None
     work_item_type = resolve_work_item_type(story, getattr(args, "work_item_type", DEFAULT_WORK_ITEM_TYPE_ARG))
-    description_field = FIELD_REPRO_STEPS if work_item_type.strip().lower() == "bug" else FIELD_DESCRIPTION
+    # An existing item keeps its type, so its description goes in the field that type shows.
+    shown_type = (existing_type or work_item_type).strip().lower()
+    description_field = FIELD_REPRO_STEPS if shown_type == "bug" else FIELD_DESCRIPTION
 
     if story.is_epic:
         tags = [args.tag_prefix, f"epic-{story.epic}", f"story-{story.key}"]
@@ -2027,6 +2229,13 @@ def _index_children(records: Sequence[dict[str, Any]]) -> dict[str, dict[str, di
         if title_match:
             by_story_title[title_match.group(1).lower()] = record
     return {"by_tag": by_tag, "by_story_title": by_story_title}
+
+
+def _match_by_tag(by_tag: dict[str, dict[str, Any]], story: Story) -> dict[str, Any] | None:
+    current = by_tag.get(story.item_tag.lower())
+    if current is None and story.legacy_item_tag:
+        current = by_tag.get(story.legacy_item_tag.lower())
+    return current
 
 
 def find_existing(
@@ -2357,7 +2566,7 @@ def sync(
                 matched_in_parent = True
             elif parent_id in children_index:
                 idx = children_index[parent_id]
-                current = idx["by_tag"].get(story.item_tag.lower())
+                current = _match_by_tag(idx["by_tag"], story)
                 if current is None and story.is_epic:
                     current = idx["by_story_title"].get(story.key.lower())
                 if current is not None:
@@ -2399,7 +2608,7 @@ def sync(
             else:
                 if parent_id in children_index:
                     idx = children_index[parent_id]
-                    current = idx["by_tag"].get(story.item_tag.lower())
+                    current = _match_by_tag(idx["by_tag"], story)
                     if current is None and story.is_epic:
                         current = idx["by_story_title"].get(story.key.lower())
                     if current is not None:
@@ -2465,7 +2674,11 @@ def sync(
             updated += 1
             continue
 
-        desired = build_desired(story, args)
+        existing_type = ""
+        legacy_plan = story.record_path is not None and story.record_path.name.lower().endswith("-plan.md")
+        if current is not None and not legacy_plan:
+            existing_type = str(current["fields"].get("System.WorkItemType") or "")
+        desired = build_desired(story, args, existing_type)
         work_item_type = resolve_work_item_type(story, args.work_item_type)
 
         if current is None:
@@ -2483,7 +2696,13 @@ def sync(
                 if field_name == FIELD_STATE or value == "":
                     continue
                 add(operations, "/fields/" + field_name, value)
-            add(operations, "/fields/" + FIELD_TAGS, "; ".join(desired["tags"]))
+            # The sync digest claims the state too, so it waits for the call that applies a non-default state.
+            # Otherwise a failed state change would read as "unchanged" on the next run.
+            digest_waits = desired["state"] not in (None, "New")
+            create_tags = [
+                tag for tag in desired["tags"] if not (digest_waits and tag.startswith(SYNC_TAG_PREFIX))
+            ]
+            add(operations, "/fields/" + FIELD_TAGS, "; ".join(create_tags))
             relation_comment = (
                 f"BMad Epic {story.epic} sync" if story.is_epic else f"BMad {story.group} sync"
             )
@@ -2523,8 +2742,8 @@ def sync(
             metadata_written += _maybe_record_metadata(story, new_id, parent_id, args, metadata_errors)
             created_record = _ado_record_from_item(item)
             if not created_record["tags"]:
-                created_record["tags"] = list(desired["tags"])
-                created_record["hash"] = desired["hash"]
+                created_record["tags"] = create_tags
+                created_record["hash"] = None if digest_waits else desired["hash"]
             items_by_id[new_id] = created_record
             children_by_parent_id.setdefault(parent_id, {})[new_id] = created_record
             parent_idx = children_index.setdefault(parent_id, {"by_tag": {}, "by_story_title": {}})
@@ -2532,8 +2751,12 @@ def sync(
             if story.is_epic:
                 parent_idx["by_story_title"][story.key.lower()] = created_record
             # Set the state in a second call so a New -> Closed transition cannot fail the create.
+            state_ops: list[dict[str, Any]] = []
             if desired["state"] and desired["state"] != item.get("fields", {}).get(FIELD_STATE):
-                state_ops = [{"op": "add", "path": "/fields/" + FIELD_STATE, "value": desired["state"]}]
+                add(state_ops, "/fields/" + FIELD_STATE, desired["state"])
+            if digest_waits:
+                add(state_ops, "/fields/" + FIELD_TAGS, "; ".join(desired["tags"]))
+            if state_ops:
                 client.update_work_item(new_id, state_ops, args.bypass_rules)
             print(
                 f"  CREATED #{new_id}  [{work_item_type}] {story.work_item_title}  "
