@@ -92,9 +92,11 @@ ticket in `ticket` (epic folders) or has a matching `<stem>.md` beside it (backl
 - **Content** (title, description, acceptance criteria, `Synced from` source) comes from the
   ticket, or from its legacy `*-plan.md`. An entry with no leaf file uses the entry's `title`,
   `description`, and `verify`, unless the result holds its own Intent or Requirements.
-- **Metadata:** `ado_*` keys are read from the ticket first, then the result. They are written back
-  to the ticket, so an item synced before its build keeps its work item. An entry with no leaf file
-  records them in the result.
+- **Metadata:** `ado_*` keys are read from the primary file first, then the result, and written back
+  to the primary file, so an item synced before its build keeps its work item. The primary file is
+  the legacy `*-plan.md` when one exists, otherwise the ticket. Keys missing from a backlog plan are
+  also read from `<stem>.md`; for an epic entry with a plan, the leaf ticket is not read. An entry
+  with neither plan nor leaf file records them in the result.
 - `--file` accepts the ticket, the result, or both, and selects the same single item as discovery.
 
 Both v7.0/v7.1 sections (`## Story` / `## Intent`, `## Acceptance Criteria`, `## Tasks & Acceptance`)

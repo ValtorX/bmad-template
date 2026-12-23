@@ -2090,6 +2090,52 @@ class ResultFileTests(unittest.TestCase):
         self.assertEqual((story.record_path, story.status), (plan, "done"))
         self._assert_file_selects(story, plan, spec, plan_result, spec_result)
 
+    def test_spec_synced_under_its_old_tag_is_reused(self) -> None:
+        self._write(self.initiative / "spec-x.md", "title: Spec X", "## Intent\n\nDo X.\n")
+        for points_only in (False, True):
+            with self.subTest(points_only=points_only):
+                client = FakeAdoClient()
+                client.add_existing_child(
+                    4000, 6001, {"System.Title": "Spec X", "System.Tags": "bmad; standalone; bmad-item-spec-x"}
+                )
+                story = self._only()
+                story.points = 3
+                args = _make_args(parent_id=4000, points_only=points_only, no_write_metadata=True)
+                with redirect_stdout(io.StringIO()):
+                    ado.sync(client, [story], args, [4000])
+                self.assertEqual([(kind, payload[0]) for kind, payload in client.calls], [("update", 6001)])
+
+    def test_backlog_plan_result_belongs_to_the_plan_item(self) -> None:
+        plan = self._write(self.backlog / "bug-x-plan.md", "title: Crash\nstatus: in-progress", "## Intent\nFix.\n")
+        result = self._write(self.backlog / "bug-x-plan-result.md", "status: built", self.PROOF)
+        story = self._only()
+        self.assertEqual((story.key, story.record_path, story.status), ("bug-x", plan, "built"))
+        self._assert_file_selects(story, plan, result)
+
+    def test_backlog_names_that_differ_in_case_are_one_item(self) -> None:
+        base = self._write(self.backlog / "bug-X.md", "title: Crash\ntype: bug", "## Description\n\nIt crashes.\n")
+        result = self._write(self.backlog / "bug-x-result.md", "status: built", self.PROOF)
+        story = self._only()
+        self.assertEqual((story.record_path, story.status), (base, "built"))
+        self._assert_file_selects(story, base, result)
+
+    def test_failed_state_change_after_create_is_retried(self) -> None:
+        self._write(self.initiative / "plan-y.md", "title: Y\nstatus: built", "## Intent\nDo Y.\n")
+        client = FakeAdoClient()
+        args = _make_args(parent_id=4000)
+        with mock.patch.object(client, "update_work_item", side_effect=ado.AdoError("state rejected")):
+            with self.assertRaises(ado.AdoError), redirect_stdout(io.StringIO()):
+                ado.sync(client, self._discover(), args, [4000])
+        self.assertEqual(client.items[5000]["fields"]["System.State"], "New")
+
+        with redirect_stdout(io.StringIO()):
+            ado.sync(client, self._discover(), args, [4000])
+        self.assertEqual(client.items[5000]["fields"]["System.State"], "Resolved")
+        out = io.StringIO()
+        with redirect_stdout(out):
+            ado.sync(client, self._discover(), args, [4000])
+        self.assertIn("unchanged #5000", out.getvalue())
+
     def test_non_markdown_backlog_file_is_a_clear_error(self) -> None:
         notes = self.backlog / "notes.txt"
         notes.write_text("x", encoding="utf-8")

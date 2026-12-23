@@ -740,6 +740,13 @@ class Story:
         return f"story-{self.key}" if self.epic is not None else f"{ITEM_TAG_PREFIX}{self.key}"
 
     @property
+    def legacy_item_tag(self) -> str | None:
+        """The tag `--file spec-<slug>.md` gave a spec before specs were keyed `<slug>`."""
+        if self.kind != "standalone" or self.record_path is None or not self.record_path.name.lower().startswith("spec-"):
+            return None
+        return f"{ITEM_TAG_PREFIX}{_normalize_slug(self.record_path.stem)}"
+
+    @property
     def display_label(self) -> str:
         return f"Story {self.key}" if self.epic is not None else self.key
 
@@ -1509,11 +1516,16 @@ def _standalone_slug(stem: str) -> str:
     return stem
 
 
+def _markdown_files(directory: Path) -> dict[str, Path]:
+    """Markdown files by lowercase name, so a pair whose names differ only in case still joins."""
+    return {p.name.lower(): p for p in directory.glob("*.md") if p.is_file()}
+
+
 def _plan_and_spec(path: Path) -> tuple[Path, Path | None]:
     """(`plan-<slug>.md`, `spec-<slug>.md`) when `path` is one of such a pair, else (`path`, None)."""
     prefix, rest = path.name[:5].lower(), path.name[5:].lower()
     if prefix in ("plan-", "spec-"):
-        files = {p.name.lower(): p for p in path.parent.glob("*.md") if p.is_file()}
+        files = _markdown_files(path.parent)
         plan, spec = files.get(f"plan-{rest}"), files.get(f"spec-{rest}")
         if plan is not None and spec is not None:
             return plan, spec
@@ -1536,24 +1548,23 @@ def _standalone_item(path: Path, store: Path) -> Story:
 
 def _backlog_stem(path: Path) -> str:
     """The ticket stem a backlog file belongs to."""
-    name = path.name
-    if name.lower().endswith("-plan.md"):
-        return name[: -len("-plan.md")]
+    stem = path.stem
     if _is_result_file(path):
-        stem = name[: -len(_RESULT_SUFFIX)]
+        ticket = path.name[: -len(_RESULT_SUFFIX)]
+        files = _markdown_files(path.parent)
         # A legacy plan with no ticket file beside it is the ticket the result belongs to.
-        if any(path.with_name(f"{stem}{suffix}").is_file() for suffix in (".md", "-plan.md")):
-            return stem
-    return path.stem
+        if any(f"{ticket}{suffix}".lower() in files for suffix in (".md", "-plan.md")):
+            stem = ticket
+    # A plan, and the result of a plan, belong to the plan's ticket.
+    return stem[: -len("-plan")] if stem.lower().endswith("-plan") else stem
 
 
 def _backlog_item(backlog_dir: Path, stem: str, store: Path) -> Story:
     """One item from `<stem>.md`, `<stem>-plan.md`, and `<stem>-result.md`, whichever exist."""
-    # Matched by lowercase name, so a pair whose names differ only in case still joins.
-    files = {p.name.lower(): p for p in backlog_dir.glob("*.md") if p.is_file()}
+    files = _markdown_files(backlog_dir)
     base = files.get(f"{stem}.md".lower())
     plan = files.get(f"{stem}-plan.md".lower())
-    result = files.get(f"{stem}{_RESULT_SUFFIX}".lower())
+    results = [files.get(f"{name}{_RESULT_SUFFIX}".lower()) for name in (stem, f"{stem}-plan")]
     primary = plan or base
     if primary is None:
         raise ValueError(f"No Markdown record `{stem}.md` or `{stem}-plan.md` in {backlog_dir}; pass a `.md` file.")
@@ -1563,7 +1574,7 @@ def _backlog_item(backlog_dir: Path, stem: str, store: Path) -> Story:
         slug=stem,
         store=store,
         secondary_path=base if plan is not None else None,
-        receipt_path=result if result is not None and result != primary and _is_result_file(result) else None,
+        receipt_path=next((r for r in results if r is not None and r != primary and _is_result_file(r)), None),
     )
 
 
@@ -2222,6 +2233,13 @@ def _index_children(records: Sequence[dict[str, Any]]) -> dict[str, dict[str, di
     return {"by_tag": by_tag, "by_story_title": by_story_title}
 
 
+def _match_by_tag(by_tag: dict[str, dict[str, Any]], story: Story) -> dict[str, Any] | None:
+    current = by_tag.get(story.item_tag.lower())
+    if current is None and story.legacy_item_tag:
+        current = by_tag.get(story.legacy_item_tag.lower())
+    return current
+
+
 def find_existing(
     client: AdoClient, parent_id: int, epic: int, points_field: str = DEFAULT_POINTS_FIELD
 ) -> dict[str, dict[str, Any]]:
@@ -2550,7 +2568,7 @@ def sync(
                 matched_in_parent = True
             elif parent_id in children_index:
                 idx = children_index[parent_id]
-                current = idx["by_tag"].get(story.item_tag.lower())
+                current = _match_by_tag(idx["by_tag"], story)
                 if current is None and story.is_epic:
                     current = idx["by_story_title"].get(story.key.lower())
                 if current is not None:
@@ -2592,7 +2610,7 @@ def sync(
             else:
                 if parent_id in children_index:
                     idx = children_index[parent_id]
-                    current = idx["by_tag"].get(story.item_tag.lower())
+                    current = _match_by_tag(idx["by_tag"], story)
                     if current is None and story.is_epic:
                         current = idx["by_story_title"].get(story.key.lower())
                     if current is not None:
@@ -2680,7 +2698,13 @@ def sync(
                 if field_name == FIELD_STATE or value == "":
                     continue
                 add(operations, "/fields/" + field_name, value)
-            add(operations, "/fields/" + FIELD_TAGS, "; ".join(desired["tags"]))
+            # The sync digest claims the state too, so it waits for the call that applies a non-default state.
+            # Otherwise a failed state change would read as "unchanged" on the next run.
+            digest_waits = desired["state"] not in (None, "New")
+            create_tags = [
+                tag for tag in desired["tags"] if not (digest_waits and tag.startswith(SYNC_TAG_PREFIX))
+            ]
+            add(operations, "/fields/" + FIELD_TAGS, "; ".join(create_tags))
             relation_comment = (
                 f"BMad Epic {story.epic} sync" if story.is_epic else f"BMad {story.group} sync"
             )
@@ -2720,8 +2744,8 @@ def sync(
             metadata_written += _maybe_record_metadata(story, new_id, parent_id, args, metadata_errors)
             created_record = _ado_record_from_item(item)
             if not created_record["tags"]:
-                created_record["tags"] = list(desired["tags"])
-                created_record["hash"] = desired["hash"]
+                created_record["tags"] = create_tags
+                created_record["hash"] = None if digest_waits else desired["hash"]
             items_by_id[new_id] = created_record
             children_by_parent_id.setdefault(parent_id, {})[new_id] = created_record
             parent_idx = children_index.setdefault(parent_id, {"by_tag": {}, "by_story_title": {}})
@@ -2729,8 +2753,12 @@ def sync(
             if story.is_epic:
                 parent_idx["by_story_title"][story.key.lower()] = created_record
             # Set the state in a second call so a New -> Closed transition cannot fail the create.
+            state_ops: list[dict[str, Any]] = []
             if desired["state"] and desired["state"] != item.get("fields", {}).get(FIELD_STATE):
-                state_ops = [{"op": "add", "path": "/fields/" + FIELD_STATE, "value": desired["state"]}]
+                add(state_ops, "/fields/" + FIELD_STATE, desired["state"])
+            if digest_waits:
+                add(state_ops, "/fields/" + FIELD_TAGS, "; ".join(desired["tags"]))
+            if state_ops:
                 client.update_work_item(new_id, state_ops, args.bypass_rules)
             print(
                 f"  CREATED #{new_id}  [{work_item_type}] {story.work_item_title}  "
