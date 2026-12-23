@@ -101,7 +101,105 @@ def _copy_minimal_template(dst: Path, *, include_extra_skill: bool = True) -> No
             f.unlink()
 
 
+RETIRED_V730_SKILLS = ("bmad-ingest", "bmad-qa-generate-e2e-tests")
+
+
+def _render_skill(proj: Path, skill_name: str, *assignments: str) -> str:
+    """The workflow `skill_name` prints in `proj`, as the agent running it reads it."""
+    uv_bin = shutil.which("uv")
+    assert uv_bin, "uv is required to run PEP 723 BMad scripts"
+    cmd = [
+        uv_bin,
+        "run",
+        "--no-project",
+        "--python",
+        "3.12",
+        "--with",
+        "jinja2>=3.1",
+        "python",
+        str(proj / "_bmad" / "scripts" / "render_skill.py"),
+        "--project-root",
+        str(proj),
+        "--skill",
+        str(proj / ".agents" / "skills" / skill_name),
+    ]
+    for assignment in assignments:
+        cmd += ["--set", assignment]
+
+    def run(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", check=False)
+
+    proc = run([cmd[0], cmd[1], "--offline", *cmd[2:]])
+    if proc.returncode != 0:
+        proc = run(cmd)
+    assert proc.returncode == 0, f"{skill_name}: {proc.stdout}{proc.stderr}"
+    return proc.stdout
+
+
+def _inherited_facts(skill_name: str, table: str) -> list[str]:
+    data = tomllib.loads((TEMPLATE_ROOT / "customization" / "custom" / f"{skill_name}.toml").read_text(encoding="utf-8"))
+    return data[table]["persistent_facts"]
+
+
 class InstallerTests(unittest.TestCase):
+    def assert_facts_rendered(self, rendered: str, facts: list[str]) -> None:
+        for fact in facts:
+            self.assertIn(f"- {fact}", rendered)
+
+    def assert_team_rules_rendered(self, proj: Path) -> None:
+        policies = ["file:_bmad/custom/policies/subagent-models.md", "file:_bmad/custom/policies/no-deferred-work.md"]
+
+        # Amelia carries every team rule whether or not a human is in the chat.
+        dev_facts = _inherited_facts("bmad-agent-dev", "agent")
+        dev_rules = policies + [
+            "No approval stop:",
+            "Result record:",
+            "Frozen 'Never' boundary:",
+            "Managed AGENTS.md block:",
+        ]
+        self.assertEqual(len(dev_facts), len(dev_rules))
+        for fact, rule in zip(dev_facts, dev_rules, strict=True):
+            self.assertTrue(fact.startswith(rule), msg=fact)
+        for assignments in ((), ("workflow.interactive=false",)):
+            self.assert_facts_rendered(_render_skill(proj, "bmad-agent-dev", *assignments), dev_facts)
+
+        review_facts = _inherited_facts("bmad-code-review", "workflow")
+        rendered = _render_skill(proj, "bmad-code-review")
+        self.assert_facts_rendered(rendered, review_facts)
+        for phrase in (
+            *policies,
+            "without showing the patch menu",
+            "mark <the folder of {plan_file}> <ticket> done",
+            "dated block under `## Code Review`",
+            "Frozen 'Never' boundary:",
+        ):
+            self.assertIn(phrase, rendered)
+        override = (TEMPLATE_ROOT / "customization" / "custom" / "bmad-code-review.toml").read_text(encoding="utf-8")
+        self.assertNotRegex(override, r"step[ -]0\d|lenses_ran|review_loop_iteration")
+
+        # An explicit Build keeps the facts it had under v7.2.1.
+        build_rules = {
+            "bmad-build": policies
+            + ["Checkpoint 1 (step 02):", "Plan record:", "Frozen 'Never' boundary:", "Managed AGENTS.md block:"],
+            "bmad-build-auto": policies + ["Plan record:", "Frozen 'Never' boundary:", "Managed AGENTS.md block:"],
+        }
+        for skill_name, rules in build_rules.items():
+            facts = _inherited_facts(skill_name, "workflow")
+            self.assertEqual(len(facts), len(rules), msg=skill_name)
+            for fact, rule in zip(facts, rules, strict=True):
+                self.assertTrue(fact.startswith(rule), msg=fact)
+            self.assert_facts_rendered(_render_skill(proj, skill_name), facts)
+
+        rendered = _render_skill(proj, "bmad-agent-po")
+        self.assert_facts_rendered(rendered, _inherited_facts("bmad-agent-po", "agent"))
+        self.assertIn("`*-result.md`, `*-plan.md`", rendered)
+        self.assertIn("A ticket is started once it has a result or plan file", rendered)
+        checks = list((proj / "_bmad" / "render" / "bmad-agent-po").rglob("validate-checks.md"))
+        self.assertTrue(checks)
+        closure = checks[0].read_text(encoding="utf-8")
+        self.assertIn("named in the epic's result files and plans", closure)
+        self.assertIn("`## Code Review` block in its result or plan file", closure)
+
     def test_maintain_check_passes(self) -> None:
         proc = subprocess.run(
             [sys.executable, str(MAINTAIN_SCRIPT), "check"],
@@ -122,7 +220,7 @@ class InstallerTests(unittest.TestCase):
         self.assertFalse((TEMPLATE_ROOT / "upstream" / "skills" / "bmad-founder-agent-advisor").exists())
         self.assertFalse((TEMPLATE_ROOT / "upstream" / "skills" / "bmod-founder").exists())
         upstream_skill_dirs = [p for p in (TEMPLATE_ROOT / "upstream" / "skills").iterdir() if p.is_dir()]
-        self.assertEqual(len(upstream_skill_dirs), 30)
+        self.assertEqual(len(upstream_skill_dirs), 29)
         for mod_rel in (
             "bmod-core-tools/bmod.toml",
             "bmod-method/bmod.toml",
@@ -130,7 +228,7 @@ class InstallerTests(unittest.TestCase):
             "bmad-creative-agent-director/bmod.toml",
         ):
             mod_cfg = tomllib.loads((TEMPLATE_ROOT / "upstream" / "skills" / mod_rel).read_text(encoding="utf-8"))
-            self.assertEqual(mod_cfg["bmod"]["version"], "7.2.1", msg=mod_rel)
+            self.assertEqual(mod_cfg["bmod"]["version"], "7.3.0", msg=mod_rel)
 
     def test_maintain_check_catches_errors(self) -> None:
         with tempfile.TemporaryDirectory(prefix="bmad-test-maintain-") as tmp:
@@ -327,16 +425,16 @@ class InstallerTests(unittest.TestCase):
             self.assertFalse((proj / ".agents" / "skills" / "bmad-founder-agent-advisor").exists())
             self.assertFalse((proj / ".agents" / "skills" / "bmod-founder").exists())
 
-            # BMad setup.py ran, v7.2.0 scripts installed, and explicit --project-name took effect
+            # BMad setup.py ran, v7.3.0 scripts installed, and explicit --project-name took effect
             bmad_cfg = tomllib.loads((proj / "_bmad" / "config.toml").read_text(encoding="utf-8"))
             self.assertEqual(bmad_cfg["core"]["project_name"], "CustomNamedApp")
             self.assertTrue((proj / "_bmad" / "scripts" / "resolve_customization.py").is_file())
             self.assertTrue((proj / "_bmad" / "scripts" / "detect_env.py").is_file())
             self.assertTrue((proj / "_bmad" / "method" / "scripts" / "tickets.py").is_file())
-            self.assertTrue((proj / "_bmad" / "method" / "scripts" / "spec_lint.py").is_file())
+            self.assertTrue((proj / "_bmad" / "method" / "scripts" / "stage_review.py").is_file())
             self.assertTrue((proj / "_bmad" / "method" / "scripts" / "frontmatter.py").is_file())
 
-            # Smoke-run v7.2.0 scripts
+            # Smoke-run v7.3.0 scripts
             detect_proc = subprocess.run(
                 [sys.executable, str(proj / "_bmad" / "scripts" / "detect_env.py"), "--help"],
                 capture_output=True,
@@ -353,36 +451,16 @@ class InstallerTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(trace_proc.returncode, 0, msg=trace_proc.stdout + trace_proc.stderr)
-            uv_bin = shutil.which("uv")
-            self.assertIsNotNone(uv_bin, msg="uv is required to run PEP 723 BMad scripts")
-            lint_cmd_base = [
-                uv_bin,
-                "run",
-                "--no-project",
-                "--python",
-                "3.12",
-                "--with",
-                "pyyaml>=6.0.2,<7",
-                "python",
-                str(proj / "_bmad" / "method" / "scripts" / "spec_lint.py"),
-                "--help",
-            ]
-            lint_proc = subprocess.run(
-                [lint_cmd_base[0], lint_cmd_base[1], "--offline", *lint_cmd_base[2:]],
+            stage_proc = subprocess.run(
+                [sys.executable, str(proj / "_bmad" / "method" / "scripts" / "stage_review.py"), "--help"],
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 check=False,
             )
-            if lint_proc.returncode != 0:
-                lint_proc = subprocess.run(
-                    lint_cmd_base,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    check=False,
-                )
-            self.assertEqual(lint_proc.returncode, 0, msg=lint_proc.stdout + lint_proc.stderr)
+            self.assertEqual(stage_proc.returncode, 0, msg=stage_proc.stdout + stage_proc.stderr)
+            uv_bin = shutil.which("uv")
+            self.assertIsNotNone(uv_bin, msg="uv is required to run PEP 723 BMad scripts")
 
             # Project _bmad/custom/config.toml & *.user.toml untouched
             custom_cfg = tomllib.loads((proj / "_bmad" / "custom" / "config.toml").read_text(encoding="utf-8"))
@@ -416,13 +494,13 @@ class InstallerTests(unittest.TestCase):
             self.assertIn("file:_bmad/custom/policies/subagent-models.md", facts)
             self.assertIn("file:_bmad/custom/policies/no-deferred-work.md", facts)
 
-            # All inherited skill overrides pass resolve_customization.py --check cleanly on v7.2.0
+            # All inherited skill overrides pass resolve_customization.py --check cleanly on v7.3.0
             inherited_overrides = sorted(
                 p.stem
                 for p in (TEMPLATE_ROOT / "customization" / "custom").glob("*.toml")
                 if p.name not in ("config.toml", "rules.toml") and not p.name.endswith(".user.toml")
             )
-            self.assertEqual(len(inherited_overrides), 24)
+            self.assertEqual(len(inherited_overrides), 23)
             render_targets: list[str] = []
             for skill_name in inherited_overrides:
                 skill_dir = proj / ".agents" / "skills" / skill_name
@@ -495,6 +573,7 @@ class InstallerTests(unittest.TestCase):
                 any(p.name != ".gitignore" for p in render_dir.iterdir()),
                 msg="Expected render_skill.py to populate _bmad/render/",
             )
+            self.assert_team_rules_rendered(proj)
 
             # AGENTS.md has both bmad:context untouched and bmad-template managed block appended outside it
             agents_first = (proj / "AGENTS.md").read_text(encoding="utf-8")
@@ -573,9 +652,9 @@ class InstallerTests(unittest.TestCase):
             self.assertIn("packages/", nested_status)
             shutil.rmtree(proj / "packages")
 
-            # Verify v7.2.0 scripts installed & founder excluded in local mode, and render cache clears on re-sync
+            # Verify v7.3.0 scripts installed & founder excluded in local mode, and render cache clears on re-sync
             self.assertTrue((proj / "_bmad" / "scripts" / "detect_env.py").is_file())
-            self.assertTrue((proj / "_bmad" / "method" / "scripts" / "spec_lint.py").is_file())
+            self.assertTrue((proj / "_bmad" / "method" / "scripts" / "stage_review.py").is_file())
             self.assertTrue((proj / "_bmad" / "method" / "scripts" / "frontmatter.py").is_file())
             self.assertFalse((proj / ".agents" / "skills" / "bmad-founder-agent-advisor").exists())
             local_render_dir = proj / "_bmad" / "render"
@@ -770,7 +849,7 @@ class InstallerTests(unittest.TestCase):
             dev_override = tomllib.loads((custom_dir / "bmad-agent-dev.toml").read_text(encoding="utf-8"))
             self.assertEqual(dev_override["agent"]["communication_style"], "Use strict typing")
 
-            # Merged overrides pass v7.2.0 resolve_customization.py --check cleanly
+            # Merged overrides pass v7.3.0 resolve_customization.py --check cleanly
             for merged_skill in ("bmad-build", "bmad-agent-dev"):
                 merged_chk = subprocess.run(
                     [
@@ -866,6 +945,56 @@ class InstallerTests(unittest.TestCase):
             # Project override for retired inherited TOML is still preserved in _bmad/custom/bmad-goal.toml
             restored = tomllib.loads((proj / "_bmad" / "custom" / "bmad-goal.toml").read_text(encoding="utf-8"))
             self.assertEqual(restored["workflow"]["persistent_facts"], ["Keep this project rule"])
+
+    def test_v730_upgrade_removes_retired_skills_and_keeps_project_files(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bmad-test-upgrade-") as tmp:
+            tmp_path = Path(tmp)
+            old_tpl = tmp_path / "tpl-v721"
+            _copy_minimal_template(old_tpl, include_extra_skill=False)
+            for name in RETIRED_V730_SKILLS:
+                skill = old_tpl / "upstream" / "skills" / name
+                skill.mkdir(parents=True)
+                (skill / "SKILL.md").write_text(f"---\nname: {name}\n---\n", encoding="utf-8")
+                (old_tpl / "customization" / "custom" / f"{name}.toml").write_text(
+                    '[workflow]\npersistent_facts = ["file:_bmad/custom/policies/subagent-models.md"]\n',
+                    encoding="utf-8",
+                )
+
+            for mode in ("committed", "local"):
+                with self.subTest(mode=mode):
+                    proj = tmp_path / f"App-{mode}"
+                    proj.mkdir()
+                    init_git_repo(proj)
+                    registry = tmp_path / f"registry-{mode}.json"
+                    project_files = {
+                        ".agents/skills/unmanaged-local/SKILL.md": "---\nname: unmanaged-local\n---\n",
+                        "_bmad/custom/config.toml": '[core]\nactive_initiative = "initiative-sample"\n',
+                        "_bmad/custom/project/bmad-build.toml": '[workflow]\npersistent_facts = ["Project rule"]\n',
+                        "_bmad/custom/bmad-build.user.toml": '[workflow]\npersistent_facts = ["Personal note"]\n',
+                        "_bmad/custom/bmad-ingest.user.toml": '[workflow]\npersistent_facts = ["Personal ingest"]\n',
+                        "_bmad-output/backlog/story-keep.md": "---\ntype: story\n---\nKeep.\n",
+                        "_bmad-output/backlog/story-keep-plan.md": "---\nticket: story-keep\n---\nKeep.\n",
+                    }
+                    for rel, text in project_files.items():
+                        (proj / rel).parent.mkdir(parents=True, exist_ok=True)
+                        (proj / rel).write_bytes(text.encode("utf-8"))
+
+                    base_args = ("--non-interactive", "--no-shim", "--registry", str(registry))
+                    first = run_installer(str(proj), "--mode", mode, *base_args, template_root=old_tpl)
+                    self.assertEqual(first.returncode, 0, msg=first.stdout + first.stderr)
+                    for name in RETIRED_V730_SKILLS:
+                        self.assertTrue((proj / ".agents" / "skills" / name / "SKILL.md").is_file())
+                        self.assertTrue((proj / "_bmad" / "custom" / f"{name}.toml").is_file())
+
+                    second = run_installer(str(proj), *base_args)
+                    self.assertEqual(second.returncode, 0, msg=second.stdout + second.stderr)
+                    for name in RETIRED_V730_SKILLS:
+                        self.assertFalse((proj / ".agents" / "skills" / name).exists(), msg=name)
+                        self.assertFalse((proj / "_bmad" / "custom" / f"{name}.toml").exists(), msg=name)
+                    self.assertTrue((proj / ".agents" / "skills" / "bmad-distill" / "SKILL.md").is_file())
+                    self.assertTrue((proj / "_bmad" / "custom" / "bmad-distill.toml").is_file())
+                    for rel, text in project_files.items():
+                        self.assertEqual((proj / rel).read_bytes(), text.encode("utf-8"), msg=rel)
 
     def test_update_all_preserves_modes_propagates_changes_skips_missing_and_isolates_errors(self) -> None:
         with tempfile.TemporaryDirectory(prefix="bmad-test-update-all-") as tmp:

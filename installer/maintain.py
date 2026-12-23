@@ -431,7 +431,7 @@ def cmd_update_upstream(repo_root: Path | None = None) -> int:
     print(
         "Upstream BMad skills refreshed. Next steps:\n"
         "  1. Re-sync dogfood installation: "
-        "uv run --no-project --python 3.12 installer/install.py --template-root . --mode committed --non-interactive --no-shim .\n"
+        "uv run --no-project --python 3.12 installer/install.py --template-root . --mode local --local-rules agents --non-interactive --no-shim .\n"
         "  2. Validate payload: "
         "uv run --no-project --python 3.12 installer/maintain.py check\n"
         "  3. Review `git diff`."
