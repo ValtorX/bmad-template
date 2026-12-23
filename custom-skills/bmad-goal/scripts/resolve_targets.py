@@ -61,8 +61,10 @@ MET_STATES = {"done", "review"}
 GATE_MET_STATES = {"done", "dropped"}
 MARK_SPEC_STATUSES = ("done", "built")
 DEFAULT_PROTECTED_BRANCHES = ["main", "master"]
-DEFAULT_BUILD_REVIEW = "quick"
-VALID_BUILD_REVIEWS = ("none", "quick", "thorough", "auto")
+DEFAULT_BUILD_REVIEW = "low"
+VALID_BUILD_REVIEWS = ("none", "low", "medium", "high")
+# Values project overrides may still hold from before v7.3.0.
+LEGACY_BUILD_REVIEWS = {"quick": "medium", "auto": "medium", "thorough": "high"}
 
 
 class ResolveError(Exception):
@@ -193,6 +195,7 @@ def resolve_workflow_customization(project_root: Path) -> dict[str, Any]:
     if not isinstance(wf, dict):
         raise ResolveError("Invalid customization: workflow must be a TOML table.")
     build_review = _validate_str(wf, "build_review", DEFAULT_BUILD_REVIEW).strip()
+    build_review = LEGACY_BUILD_REVIEWS.get(build_review, build_review)
     if build_review not in VALID_BUILD_REVIEWS:
         allowed = ", ".join(VALID_BUILD_REVIEWS)
         raise ResolveError(

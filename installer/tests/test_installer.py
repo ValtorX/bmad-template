@@ -190,6 +190,16 @@ class InstallerTests(unittest.TestCase):
                 self.assertTrue(fact.startswith(rule), msg=fact)
             self.assert_facts_rendered(_render_skill(proj, skill_name), facts)
 
+        # bmad-goal builds through Amelia: she accepts every level it can pass, with commits off.
+        goal = proj / ".agents" / "skills" / "bmad-goal"
+        required = tomllib.loads((goal / "bmod.toml").read_text(encoding="utf-8"))["bmod"]["required_skills"]
+        self.assertEqual({r["skill"]: r["version"] for r in required}.get("bmad-agent-dev"), "7.3.0")
+        for doc in ("SKILL.md", "bmod.toml", "customize.toml", "help/help.md"):
+            self.assertNotIn("bmad-build", (goal / doc).read_text(encoding="utf-8"), msg=doc)
+        self.assertIn("--set workflow.commit=none", (goal / "SKILL.md").read_text(encoding="utf-8"))
+        for level in ("none", "low", "medium", "high"):
+            _render_skill(proj, "bmad-agent-dev", "workflow.commit=none", f"workflow.review={level}")
+
         rendered = _render_skill(proj, "bmad-agent-po")
         self.assert_facts_rendered(rendered, _inherited_facts("bmad-agent-po", "agent"))
         self.assertIn("`*-result.md`, `*-plan.md`", rendered)

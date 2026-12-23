@@ -2,8 +2,10 @@
 [workflow]
 # Branches where bmad-goal refuses to run or commit.
 protected_branches = ["main", "master"]
-# Review mode passed to bmad-build ("none", "quick", "thorough", or "auto").
-build_review = "quick"
+# Review level Amelia (bmad-agent-dev) uses in the build step: "none", "low", "medium", or "high".
+# bmad-code-review always follows, so "low" is enough by default. The older values "quick" and "auto"
+# still work and mean "medium"; "thorough" means "high".
+build_review = "low"
 # Extra steps run after target resolution succeeds and before dirty-tree/queue checks.
 activation_steps_prepend = []
 # Extra steps run right before the per-item loop, after all preparation stop gates pass.
