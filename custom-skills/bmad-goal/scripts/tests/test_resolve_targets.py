@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -124,7 +125,7 @@ def _make_fake_status() -> dict:
 def _default_workflow() -> dict:
     return {
         "protected_branches": ["main", "master"],
-        "build_review": "quick",
+        "build_review": "low",
         "activation_steps_prepend": [],
         "activation_steps_append": [],
         "persistent_facts": [],
@@ -307,19 +308,31 @@ class ResolveTargetsTests(unittest.TestCase):
         with mock.patch.object(rt, "_run_python_json", return_value={"workflow": {"build_review": ["quick"]}}):
             with self.assertRaises(rt.ResolveError):
                 rt.resolve_workflow_customization(self.root)
-        with mock.patch.object(rt, "_run_python_json", return_value={"workflow": {"build_review": "deep"}}):
-            with self.assertRaises(rt.ResolveError):
-                rt.resolve_workflow_customization(self.root)
+        for bad in ("deep", "LOW", "", "xhigh"):
+            with mock.patch.object(rt, "_run_python_json", return_value={"workflow": {"build_review": bad}}):
+                with self.assertRaisesRegex(rt.ResolveError, "expected one of none, low, medium, high"):
+                    rt.resolve_workflow_customization(self.root)
 
-    def test_build_review_defaults_to_quick_and_accepts_valid_overrides(self) -> None:
+    def test_build_review_defaults_to_low_and_accepts_current_and_legacy_values(self) -> None:
         script = self.root / "_bmad" / "scripts" / "resolve_customization.py"
         script.parent.mkdir(parents=True, exist_ok=True)
         script.write_text("# stub\n", encoding="utf-8")
         with mock.patch.object(rt, "_run_python_json", return_value={"workflow": {}}):
-            self.assertEqual(rt.resolve_workflow_customization(self.root)["build_review"], "quick")
-        for mode in ("none", "quick", "thorough", "auto"):
-            with mock.patch.object(rt, "_run_python_json", return_value={"workflow": {"build_review": mode}}):
-                self.assertEqual(rt.resolve_workflow_customization(self.root)["build_review"], mode)
+            self.assertEqual(rt.resolve_workflow_customization(self.root)["build_review"], "low")
+        expected = {
+            "none": "none",
+            "low": "low",
+            "medium": "medium",
+            "high": "high",
+            "quick": "medium",
+            "auto": "medium",
+            "thorough": "high",
+        }
+        for value, level in expected.items():
+            with mock.patch.object(rt, "_run_python_json", return_value={"workflow": {"build_review": value}}):
+                self.assertEqual(rt.resolve_workflow_customization(self.root)["build_review"], level, msg=value)
+        shipped = tomllib.loads((rt.skill_root() / "customize.toml").read_text(encoding="utf-8"))
+        self.assertEqual(shipped["workflow"]["build_review"], "low")
 
     def test_malformed_frontmatter_raises(self) -> None:
         bad = self.root / "docs" / "broken.md"
