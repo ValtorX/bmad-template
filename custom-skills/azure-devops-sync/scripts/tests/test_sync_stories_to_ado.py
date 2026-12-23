@@ -2092,8 +2092,10 @@ class ResultFileTests(unittest.TestCase):
 
     def test_spec_synced_under_its_old_tag_is_reused(self) -> None:
         self._write(self.initiative / "spec-x.md", "title: Spec X", "## Intent\n\nDo X.\n")
-        for points_only in (False, True):
-            with self.subTest(points_only=points_only):
+        for paired, points_only in ((False, False), (False, True), (True, False), (True, True)):
+            with self.subTest(paired=paired, points_only=points_only):
+                if paired:
+                    self._write(self.initiative / "plan-x.md", "title: Plan X", "## Intent\n\nPlan.\n")
                 client = FakeAdoClient()
                 client.add_existing_child(
                     4000, 6001, {"System.Title": "Spec X", "System.Tags": "bmad; standalone; bmad-item-spec-x"}

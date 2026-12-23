@@ -701,6 +701,8 @@ class Story:
     ado_url: str = ""
     ado_parent_id: int | None = None
     ado_metadata_from_secondary: bool = False
+    # The tag `--file spec-<slug>.md` gave a spec before specs were keyed `<slug>`.
+    legacy_item_tag: str = ""
 
     def __post_init__(self) -> None:
         if not self.group:
@@ -738,13 +740,6 @@ class Story:
     @property
     def item_tag(self) -> str:
         return f"story-{self.key}" if self.epic is not None else f"{ITEM_TAG_PREFIX}{self.key}"
-
-    @property
-    def legacy_item_tag(self) -> str | None:
-        """The tag `--file spec-<slug>.md` gave a spec before specs were keyed `<slug>`."""
-        if self.kind != "standalone" or self.record_path is None or not self.record_path.name.lower().startswith("spec-"):
-            return None
-        return f"{ITEM_TAG_PREFIX}{_normalize_slug(self.record_path.stem)}"
 
     @property
     def display_label(self) -> str:
@@ -1537,6 +1532,9 @@ def _standalone_item(path: Path, store: Path) -> Story:
     primary, spec = _plan_and_spec(path)
     story = parse_standalone_file(primary, kind="standalone", slug=_standalone_slug(primary.stem), store=store)
     receipt = _receipt_beside(primary)
+    spec_stem = (spec or primary).stem
+    if spec_stem.lower().startswith("spec-"):
+        story.legacy_item_tag = f"{ITEM_TAG_PREFIX}{_normalize_slug(spec_stem)}"
     if spec is not None:
         # The plan keeps its content; the spec only supplies `ado_*` keys the plan lacks.
         _fill_ado_from_companion(story, _read_record(spec))
